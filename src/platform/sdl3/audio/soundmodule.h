@@ -236,6 +236,8 @@ private:
         s32 levelRight = 0;
         s32 targetLeft = 0;
         s32 targetRight = 0;
+        // Whether this voice is owed a ramp to its target (StepRamps walks only these, and m_ramping counts them)
+        u8 ramping = 0;
         // The passes the sound has left (one unless the game asked for a loop count; never 0, since a 0 would mean the
         // processor's own loop flag went uncounted), and where it was reading last frame
         u32 passesLeft = 1;
@@ -270,6 +272,8 @@ private:
     SoundMemory m_memory;
     Sound m_sounds[SoundSlots];
     Channel m_channels[VoiceCount];
+    // How many of those are owed a ramp: StepRamps walks the ramping ones, and with none it is a single compare
+    s32 m_ramping = 0;
     MusicStream m_streams[StreamChannels];
     CoreEffect m_effects[CoreCount];
     s16 m_groupLeft[GroupCount] = {};

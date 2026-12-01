@@ -24,9 +24,18 @@ requirements are in [BUILDING.md](BUILDING.md).
 
 - bgfx, bx and bimg for MinGW: generate its mingw project with GENie
   (`MINGW=/usr ../bx/tools/bin/linux/genie --gcc=mingw-gcc gmake`) and
-  `make -R -C .build/projects/gmake-mingw-gcc config=release32 bgfx bimg bimg_decode bx`. The libraries land in
-  `.build/win32_mingw-gcc/bin`, which is where the build looks, or point `$BGFX_PREFIX` at them. bgfx dlopens
-  `vulkan-1.dll` itself, so the Vulkan renderer needs no import library to link.
+  `make -R -C .build/projects/gmake-mingw-gcc config=release32 bgfx bimg bimg_decode bx CXXFLAGS=-malign-double`.
+  The libraries land in `.build/win32_mingw-gcc/bin`, which is where the build looks, or point `$BGFX_PREFIX` at them. bgfx
+  dlopens `vulkan-1.dll` itself, so the Vulkan renderer needs no import library to link. `-malign-double` is not optional —
+  it is what the game is compiled with, and bgfx's `Init` holds a `uint64_t` whose alignment both sides must agree on.
+  `python3 tools/check_bgfx_abi.py <the built libbgfxRelease.a>` checks it.
+
+  **Windows needs no `tools/bgfx-vkpack`, and Linux does.** `vulkan-1.dll` is built by MSVC, whose x86 `uint64_t` is
+  8-byte aligned — which is what `-malign-double` already gives — so a `VkSwapchainCreateInfoKHR` is 88 bytes on both
+  sides. Linux's `libvulkan.so` and its ICDs are i386 ELF with 4-byte alignment (84 bytes), which `-malign-double` does
+  not match, so the shim packs the header back there. The checker tells the two apart by the archive's own toolchain and
+  expects 88 on Windows, 84 on Linux. [BUILD_LINUX.md](BUILD_LINUX.md#bgfx-bx-and-bimg) has the table and the failure the
+  wrong one causes.
 - Shaders: `python3 tools/build_shaders.py --platform windows` generates the same GLSL 330 and SPIR-V blobs Linux checks
   in. Direct3D's DXBC blobs are the one thing a Linux shaderc cannot make, so they are generated on Windows and checked in
   (see [Direct3D](#direct3d)); a normal build only reads them.

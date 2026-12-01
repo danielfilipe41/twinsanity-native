@@ -503,8 +503,9 @@ void DrawDistortionBlock(u8* block, u8* table, const Matrix4x4* matrix, Material
     }
 
     g_distortionVertices = static_cast<u32>(vertices.size());
-    g_distortionChecksum =
-        vertices.empty() ? 0u : HashBytes(5381u, vertices.data(), vertices.size() * sizeof(StqVertex));
+    g_distortionChecksum = !HostFxDebug_KeepChecksums() || vertices.empty()
+                               ? 0u
+                               : HashBytes(5381u, vertices.data(), vertices.size() * sizeof(StqVertex));
 
     // The count the pool answers with is what the allocation would get (bgfx clamps to the frame's remaining space):
     // the copy below fills the whole list, so a short answer must not be drawn

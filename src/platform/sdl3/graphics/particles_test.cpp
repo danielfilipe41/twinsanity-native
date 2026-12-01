@@ -272,6 +272,9 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    // The proof compares the geometry it builds byte for byte, so it asks for the checksums a game run leaves off
+    Platform::Graphics::HostFxDebug_KeepChecksums(true);
+
     Platform::Graphics::HostSetDisplaySize(ProofDisplayWidth, ProofDisplayHeight);
 
     Material* flat = Platform::Graphics::MakeFlatMaterial();

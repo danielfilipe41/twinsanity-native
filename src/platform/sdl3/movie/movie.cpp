@@ -181,37 +181,38 @@ void ConvertYuvToRgba(const HostMovie::YuvFrame& frame, std::vector<u8>* rgba)
     const u8* cbPlane = yPlane + ySize;
     const u8* crPlane = frame.pixels.size() >= ySize + chromaSize * 2 ? cbPlane + chromaSize : nullptr;
     u8* out = rgba->data();
+    // The chroma planes are half size in each direction, so a 2x2 group of pixels shares one Cb/Cr pair: the pair is
+    // read once here and used for both pixels of the row and both rows of the group, instead of being indexed and
+    // bounds-checked per pixel. The clamp of the old inner loop also never fired -- the planes are always exactly
+    // width/2 by height/2, so chromaX and chromaY are already in range -- and it is gone with it. The arithmetic per
+    // pixel is unchanged, so the bytes written are the same
+    const bool hasChroma = crPlane != nullptr;
+    const u32 chromaWidth = width / 2;
+    const u32 lumaWidth = width;
     for (u32 y = 0; y < height; y++)
     {
+        const u8* luma = yPlane + static_cast<size_t>(y) * lumaWidth;
+        const u8* cbRow = hasChroma ? cbPlane + static_cast<size_t>(y / 2) * chromaWidth : nullptr;
+        const u8* crRow = hasChroma ? crPlane + static_cast<size_t>(y / 2) * chromaWidth : nullptr;
+        u8* outRow = out + static_cast<size_t>(y) * lumaWidth * 4;
         for (u32 x = 0; x < width; x++)
         {
-            s32 c = static_cast<s32>(yPlane[static_cast<size_t>(y) * width + x]) - 16;
+            const s32 c = static_cast<s32>(luma[x]) - 16;
             s32 d = 0;
             s32 e = 0;
-            if (crPlane != nullptr)
+            if (hasChroma)
             {
-                u32 chromaX = x / 2;
-                u32 chromaY = y / 2;
-                if (chromaX >= width / 2)
-                {
-                    chromaX = width / 2 - 1;
-                }
-                if (chromaY >= height / 2)
-                {
-                    chromaY = height / 2 - 1;
-                }
-                size_t chromaAt = static_cast<size_t>(chromaY) * (width / 2) + chromaX;
-                d = static_cast<s32>(cbPlane[chromaAt]) - 128;
-                e = static_cast<s32>(crPlane[chromaAt]) - 128;
+                d = static_cast<s32>(cbRow[x / 2]) - 128;
+                e = static_cast<s32>(crRow[x / 2]) - 128;
             }
             s32 red = (298 * c + 409 * e + 128) >> 8;
             s32 green = (298 * c - 100 * d - 208 * e + 128) >> 8;
             s32 blue = (298 * c + 516 * d + 128) >> 8;
-            size_t at = (static_cast<size_t>(y) * width + x) * 4;
-            out[at] = static_cast<u8>(red < 0 ? 0 : red > 255 ? 255 : red);
-            out[at + 1] = static_cast<u8>(green < 0 ? 0 : green > 255 ? 255 : green);
-            out[at + 2] = static_cast<u8>(blue < 0 ? 0 : blue > 255 ? 255 : blue);
-            out[at + 3] = 0xFF;
+            u8* pixel = outRow + static_cast<size_t>(x) * 4;
+            pixel[0] = static_cast<u8>(red < 0 ? 0 : red > 255 ? 255 : red);
+            pixel[1] = static_cast<u8>(green < 0 ? 0 : green > 255 ? 255 : green);
+            pixel[2] = static_cast<u8>(blue < 0 ? 0 : blue > 255 ? 255 : blue);
+            pixel[3] = 0xFF;
         }
     }
 }

@@ -509,9 +509,12 @@ s32 DecodeDcDiff(BitReader* reader, s32 size)
 // to a 6-bit run and a 12-bit level (non-intra meanings for the first
 // coefficient, picked by first). Quantised levels land in scan order;
 // dequantisation happens in the caller. Returns false on bad bits.
-bool DecodeAcCoefficients(BitReader* reader, s16* block, bool intraVlcFormat, bool first)
+// `endIndex` comes back as one past the highest index written, or the starting index when nothing was written: the
+// caller's quantisation walks only that far instead of all sixty-four entries
+bool DecodeAcCoefficients(BitReader* reader, s16* block, bool intraVlcFormat, bool first, u32* endIndex)
 {
     u32 index = first ? 0 : 1;
+    u32 last = index;
     while (true)
     {
         u32 code = reader->ShowBits(16);
@@ -560,6 +563,7 @@ bool DecodeAcCoefficients(BitReader* reader, s16* block, bool intraVlcFormat, bo
         }
         if (tab->run == 64) // End of block
         {
+            *endIndex = last;
             return true;
         }
         s32 run = 0;
@@ -601,9 +605,24 @@ bool DecodeAcCoefficients(BitReader* reader, s16* block, bool intraVlcFormat, bo
             return false;
         }
         block[index] = static_cast<s16>(sign != 0 ? -level : level);
+        last = index + 1;
         index++;
         first = false;
     }
+}
+
+// lround's own rule, to nearest with halfway cases away from zero, written out: the libm call was a third of the
+// decode's time (64 of them a block, 6 blocks a macroblock, and a 640x480 frame is 1200 macroblocks). An off-by-half
+// step and a truncation toward zero is that rule.
+//
+// The step is taken in long double on purpose. In double, a value just under a half -- -0.49999999999999994449, which
+// the IDCT does produce -- has `value - 0.5` round to exactly -1.0, so the truncation gave -1 where lround gives 0.
+// x86's long double has a 64-bit mantissa, which holds the sum exactly at these magnitudes (the IDCT's outputs are
+// within a few thousand), so the step neither loses nor gains a bit and the answer is lround's for every value
+inline s32 RoundHalfAwayFromZero(double value)
+{
+    const long double extended = static_cast<long double>(value);
+    return static_cast<s32>(extended >= 0.0L ? extended + 0.5L : extended - 0.5L);
 }
 
 // Separable reference IDCT (S.2.5.2 form): float, rounded at the end
@@ -622,9 +641,62 @@ void InverseDct(const s16* block, s16* pixels)
         }
         made = true;
     }
+    // The two shapes almost every block has, answered without the passes. Both are the general sums below with the
+    // coefficients that are zero left out, and the terms that remain are multiplied in the same order, so the pixels
+    // are bit for bit what the long form gives.
+    //
+    // All zero: every term of every sum is zero, so every pixel is. That is a block whose residual the encoder did not
+    // code at all -- most of an inter frame's.
+    u32 nonzero = 0;
+    for (u32 index = 0; index < 64; index++)
+    {
+        nonzero += static_cast<u32>(block[index] != 0);
+    }
+
+    if (nonzero == 0)
+    {
+        for (u32 index = 0; index < 64; index++)
+        {
+            pixels[index] = 0;
+        }
+        return;
+    }
+
+    // DC only: the sums collapse to one constant, the same for all 64 pixels. Every row of the first pass gives the
+    // same tmp, and both passes keep only their u == 0 / v == 0 term (the rest are zero coefficients)
+    if (nonzero == 1 && block[0] != 0)
+    {
+        const double rowSum = (0.7071067811865476 * block[0]) * 0.5;
+        const s16 pixel = static_cast<s16>(RoundHalfAwayFromZero((0.7071067811865476 * rowSum) * 0.5));
+        for (u32 index = 0; index < 64; index++)
+        {
+            pixels[index] = pixel;
+        }
+        return;
+    }
+
     double tmp[64];
+    // Both passes are the sums below, unchanged term for term; only the terms that cannot change an answer are left
+    // out. A row of coefficients that is all zero puts a row of zeros in tmp (every term of every sum over it is a
+    // zero), and a column of tmp that is all zero puts a column of zeros in the pixels. Most blocks are sparse -- the
+    // quantiser cleared their high frequencies -- so most of these passes were multiplying by zeros
     for (u32 y = 0; y < 8; y++)
     {
+        u32 any = 0;
+        for (u32 u = 0; u < 8; u++)
+        {
+            any |= static_cast<u32>(block[y * 8 + u] != 0);
+        }
+
+        if (any == 0)
+        {
+            for (u32 x = 0; x < 8; x++)
+            {
+                tmp[y * 8 + x] = 0.0;
+            }
+            continue;
+        }
+
         for (u32 x = 0; x < 8; x++)
         {
             double sum = 0;
@@ -636,9 +708,24 @@ void InverseDct(const s16* block, s16* pixels)
             tmp[y * 8 + x] = sum * 0.5;
         }
     }
-    for (u32 y = 0; y < 8; y++)
+    for (u32 x = 0; x < 8; x++)
     {
-        for (u32 x = 0; x < 8; x++)
+        u32 any = 0;
+        for (u32 v = 0; v < 8; v++)
+        {
+            any |= static_cast<u32>(tmp[v * 8 + x] != 0.0);
+        }
+
+        if (any == 0)
+        {
+            for (u32 y = 0; y < 8; y++)
+            {
+                pixels[y * 8 + x] = 0;
+            }
+            continue;
+        }
+
+        for (u32 y = 0; y < 8; y++)
         {
             double sum = 0;
             for (u32 v = 0; v < 8; v++)
@@ -646,7 +733,7 @@ void InverseDct(const s16* block, s16* pixels)
                 double cv = v == 0 ? 0.7071067811865476 : 1.0;
                 sum += cv * tmp[v * 8 + x] * cosTable[v][y];
             }
-            pixels[y * 8 + x] = static_cast<s16>(::std::lround(sum * 0.5));
+            pixels[y * 8 + x] = static_cast<s16>(RoundHalfAwayFromZero(sum * 0.5));
         }
     }
 }
@@ -951,10 +1038,14 @@ u32 BitReader::ReadStartCode()
 // Saturates dequantised coefficients and keeps the IDCT mismatch control
 // (7.4.3/7.4.4, the MSSG Saturate): clamps to -2048..2047, then flips the
 // last coefficient's low bit when the sum is even.
-void SaturateBlock(s16* coefficients)
+// The mismatch control over a block the caller has already zeroed: entries past `written` are still zero, so the sum
+// only has to cover the ones that hold a coefficient. The last entry is the block's own and is the one the control
+// flips, whether or not the stream coded it
+void SaturateBlock(s16* coefficients, u32 written)
 {
     s32 sum = 0;
-    for (u32 i = 0; i < 64; i++)
+    const u32 end = written < 64 ? written : 64;
+    for (u32 i = 0; i < end; i++)
     {
         s32 value = coefficients[i];
         if (value > 2047)
@@ -1776,12 +1867,18 @@ bool Decoder::DecodeBlock(BitReader* reader, const PictureInfo* info, s16* coeff
         }
         coefficients[0] = static_cast<s16>(*dcPredictor << (3 - info->intraDcPrecision));
     }
+    // Zeroed because a run can step over an index the stream never codes, which has to read as a zero coefficient.
+    // DecodeAcCoefficients says how far it wrote, so the walk below is over that span rather than all sixty-four
     s16 levels[64] = {};
-    if (!DecodeAcCoefficients(reader, levels, info->intraVlcFormat && intra, !intra))
+    u32 levelEnd = intra ? 1 : 0;
+    // The saturation walks the whole block: the caller zeroed it, and tracking which entries hold a coefficient cost
+    // more than the zeroes it skipped
+    constexpr u32 written = 64;
+    if (!DecodeAcCoefficients(reader, levels, info->intraVlcFormat && intra, !intra, &levelEnd))
     {
         return false;
     }
-    for (u32 i = (intra ? 1u : 0u); i < 64; i++)
+    for (u32 i = (intra ? 1u : 0u); i < levelEnd && i < 64; i++)
     {
         if (levels[i] == 0)
         {
@@ -1800,7 +1897,7 @@ bool Decoder::DecodeBlock(BitReader* reader, const PictureInfo* info, s16* coeff
         }
         coefficients[j] = static_cast<s16>(levels[i] < 0 ? -value : value);
     }
-    SaturateBlock(coefficients);
+    SaturateBlock(coefficients, written);
     return !reader->error;
 }
 // One clamped prediction call through predict.h's scalars: the source
@@ -2001,12 +2098,11 @@ void Decoder::StoreMacroblock(u8* target, u32 address, u32 mbType, u32 dctType)
             base = 0;
             stride = 8;
         }
+        // A row of the block is eight contiguous halfwords going to eight contiguous halfwords of the plane (the
+        // stride only moves the start of each row), so a row is one move of 16 bytes rather than eight 2-byte ones
         for (u32 row = 0; row < 8; row++)
         {
-            for (u32 column = 0; column < 8; column++)
-            {
-                plane[base + row * stride + column] = pixels[row * 8 + column];
-            }
+            ::std::memcpy(plane + base + row * stride, pixels + row * 8, 8 * sizeof(s16));
         }
     }
     u32 mbX = address % m_mbWidth;

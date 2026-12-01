@@ -108,6 +108,27 @@ constexpr s32 DownCoefficients[ResampleTaps] = {-1, 0, 2, 0, -10, 0, 35, 0, -103
                                                 10246, 16384, 10246, 0, -2960, 0, 1332, 0, -616, 0, 266, 0, -103, 0, 35,
                                                 0, -10, 0, 2, 0, -1};
 
+// The same taps for the upsampler, doubled and held to the range once, instead of recomputed for every one of the 39
+// taps on every output sample (48 000 x 39 a second of multiply-and-clamp for a table that never changes). The clamp is
+// at the same place the loop had it: 32767 is the positive limit and -32768 the negative, so the two sides differ
+constexpr s32 UpCoefficients[ResampleTaps] = {
+#define DOUBLED(tap) (((tap) * 2 > 32767) ? 32767 : (((tap) * 2 < -32768) ? -32768 : ((tap) * 2)))
+    DOUBLED(DownCoefficients[0]),  DOUBLED(DownCoefficients[1]),  DOUBLED(DownCoefficients[2]),
+    DOUBLED(DownCoefficients[3]),  DOUBLED(DownCoefficients[4]),  DOUBLED(DownCoefficients[5]),
+    DOUBLED(DownCoefficients[6]),  DOUBLED(DownCoefficients[7]),  DOUBLED(DownCoefficients[8]),
+    DOUBLED(DownCoefficients[9]),  DOUBLED(DownCoefficients[10]), DOUBLED(DownCoefficients[11]),
+    DOUBLED(DownCoefficients[12]), DOUBLED(DownCoefficients[13]), DOUBLED(DownCoefficients[14]),
+    DOUBLED(DownCoefficients[15]), DOUBLED(DownCoefficients[16]), DOUBLED(DownCoefficients[17]),
+    DOUBLED(DownCoefficients[18]), DOUBLED(DownCoefficients[19]), DOUBLED(DownCoefficients[20]),
+    DOUBLED(DownCoefficients[21]), DOUBLED(DownCoefficients[22]), DOUBLED(DownCoefficients[23]),
+    DOUBLED(DownCoefficients[24]), DOUBLED(DownCoefficients[25]), DOUBLED(DownCoefficients[26]),
+    DOUBLED(DownCoefficients[27]), DOUBLED(DownCoefficients[28]), DOUBLED(DownCoefficients[29]),
+    DOUBLED(DownCoefficients[30]), DOUBLED(DownCoefficients[31]), DOUBLED(DownCoefficients[32]),
+    DOUBLED(DownCoefficients[33]), DOUBLED(DownCoefficients[34]), DOUBLED(DownCoefficients[35]),
+    DOUBLED(DownCoefficients[36]), DOUBLED(DownCoefficients[37]), DOUBLED(DownCoefficients[38]),
+#undef DOUBLED
+};
+
 // The noise generator's two tables: where the next bit comes from, and how the clock frays
 constexpr u8 NoiseAdd[64] = {1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0,
                              0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1};
@@ -640,8 +661,7 @@ void SdlAudio::Spu2::Device::Upsample(Core& core, s32& left, s32& right)
     s32 rightOut = 0;
     for (u32 tap = 0; tap < ResampleTaps; tap++)
     {
-        s32 coefficient = DownCoefficients[tap] * 2;
-        coefficient = coefficient > 32767 ? 32767 : (coefficient < -32768 ? -32768 : coefficient);
+        const s32 coefficient = UpCoefficients[tap];
         leftOut += core.upsample[0][index + tap] * coefficient;
         rightOut += core.upsample[1][index + tap] * coefficient;
     }

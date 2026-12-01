@@ -261,15 +261,21 @@ int main(int argc, char** argv)
 
     if (verifyDisc)
     {
+        // The hash and the release it names, then out before anything is drawn: the flag is the check, not a run that
+        // plays after it (--verify-data's own shape)
         const char* located = Platform::GameData::LocatedPath();
+        bool verified = false;
         if (located == nullptr)
         {
             std::fprintf(stderr, "verify-disc: this run has no disc to verify\n");
         }
         else
         {
-            Platform::DiscVerify::Image(located);
+            verified = Platform::DiscVerify::Image(located);
         }
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return verified ? 0 : 1;
     }
 
     // The swap chain is the window's drawable, which is the resolution the file asked for (or what the display gave for it)

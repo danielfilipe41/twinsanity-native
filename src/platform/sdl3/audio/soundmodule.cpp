@@ -213,6 +213,7 @@ void SdlAudio::Spu2::SoundModule::Reset()
         sound = Sound();
     }
 
+    m_ramping = 0;
     for (Channel& channel : m_channels)
     {
         channel = Channel();
@@ -830,24 +831,65 @@ void SdlAudio::Spu2::SoundModule::TargetChannel(s32 voice, s16 left, s16 right, 
         channel.levelLeft = channel.targetLeft;
         channel.levelRight = channel.targetRight;
         SoundProcessor().SetVoiceVolume(voice, RegisterOfLevel(channel.levelLeft), RegisterOfLevel(channel.levelRight));
+        // At its target, so it is not one of the ramps StepRamps has to walk
+        if (channel.ramping)
+        {
+            channel.ramping = 0;
+            m_ramping--;
+        }
+        return;
+    }
+
+    // A ramp is now owed on this voice: StepRamps walks the ramping ones instead of all 48 every sample
+    if (!channel.ramping && (channel.levelLeft != channel.targetLeft || channel.levelRight != channel.targetRight))
+    {
+        channel.ramping = 1;
+        m_ramping++;
     }
 }
 
 void SdlAudio::Spu2::SoundModule::StepRamps()
 {
+    // Nothing ramping is the steady state — a mix is mostly voices already at the level the game gave them — and it is
+    // then one compare instead of a walk of all 48 voices, which the mix's per-sample call did 48 000 times a second
+    if (m_ramping == 0)
+    {
+        return;
+    }
+
     Device& device = SoundProcessor();
+    s32 stillRamping = 0;
     for (s32 voice = 0; voice < VoiceCount; voice++)
     {
         Channel& channel = m_channels[voice];
+        if (!channel.ramping)
+        {
+            continue;
+        }
+
+        // The walk is of the ramping voices only, so one that has reached its target leaves the count here rather than
+        // being found and skipped by every later sample
         if (channel.levelLeft == channel.targetLeft && channel.levelRight == channel.targetRight)
         {
+            channel.ramping = 0;
             continue;
         }
 
         channel.levelLeft = RampTowards(channel.levelLeft, channel.targetLeft);
         channel.levelRight = RampTowards(channel.levelRight, channel.targetRight);
         device.SetVoiceVolume(voice, RegisterOfLevel(channel.levelLeft), RegisterOfLevel(channel.levelRight));
+
+        if (channel.levelLeft == channel.targetLeft && channel.levelRight == channel.targetRight)
+        {
+            channel.ramping = 0;
+        }
+        else
+        {
+            stillRamping++;
+        }
     }
+
+    m_ramping = stillRamping;
 }
 
 // A voice's key status, as the module would report it: the processor says whether the voice is still sounding, and a looping

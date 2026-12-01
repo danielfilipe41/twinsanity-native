@@ -194,16 +194,20 @@ u32 g_drawFrame = 0;
 
 // The host vertex layouts: position + UV + colour + normal, the skin's with
 // the joint index/weight bytes (raw indices, normalized weights)
-bgfx::VertexLayout RigidLayout()
+const bgfx::VertexLayout& RigidLayout()
 {
-    // The mesh_builder's MeshVertex order: position, UV, normal bytes, colour bytes
-    bgfx::VertexLayout layout;
-    layout.begin()
-        .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::Normal, 4, bgfx::AttribType::Uint8, true)
-        .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
-        .end();
+    // The mesh_builder's MeshVertex order: position, UV, normal bytes, colour bytes. Built once: the stride and the
+    // attribute hashes never change, and the draws asked for it per submission
+    static const bgfx::VertexLayout layout = [] {
+        bgfx::VertexLayout built;
+        built.begin()
+            .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
+            .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
+            .add(bgfx::Attrib::Normal, 4, bgfx::AttribType::Uint8, true)
+            .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
+            .end();
+        return built;
+    }();
     return layout;
 }
 
@@ -240,19 +244,23 @@ u8 ScaleScreenModelChannel(u8 channel, u32 full)
 Matrix4x4 g_viewMatrix = {};
 bool g_viewSet = false;
 
-bgfx::VertexLayout SkinLayout()
+const bgfx::VertexLayout& SkinLayout()
 {
     // The mesh_builder's Ps2SkinVertex order: position, UV, normal, colour, joint index floats (0-255),
-    // then weight floats. Indices stored as floats to avoid GPU normalization of Uint8 attributes.
-    bgfx::VertexLayout layout;
-    layout.begin()
-        .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::Normal, 4, bgfx::AttribType::Uint8, true)
-        .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
-        .add(bgfx::Attrib::Indices, 3, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::Weight, 3, bgfx::AttribType::Float)
-        .end();
+    // then weight floats. Indices stored as floats to avoid GPU normalization of Uint8 attributes. Built once, like
+    // RigidLayout: a shaped skin draw asked for it up to four times
+    static const bgfx::VertexLayout layout = [] {
+        bgfx::VertexLayout built;
+        built.begin()
+            .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
+            .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
+            .add(bgfx::Attrib::Normal, 4, bgfx::AttribType::Uint8, true)
+            .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
+            .add(bgfx::Attrib::Indices, 3, bgfx::AttribType::Float)
+            .add(bgfx::Attrib::Weight, 3, bgfx::AttribType::Float)
+            .end();
+        return built;
+    }();
     return layout;
 }
 
@@ -1056,19 +1064,22 @@ namespace
 // through that helper, the shadow volumes' scaled ones and the sky's, which the game layer composes itself. A Direct3D
 // build that converted only the helper's drew the level and clipped the volumes away entirely -- so a character had no
 // shadow while the ground under it did -- and its sky was cut short too
-Matrix4x4 ClipSpaceDepth(const Matrix4x4& mvp)
+// `converted` is the caller's scratch for the converted matrix; the answer is the caller's own matrix on a
+// homogeneous-depth backend, so the GL path copies nothing. It used to return a Matrix4x4 by value, which was a 64-byte
+// copy per draw that the caller then copied again
+const Matrix4x4* ClipSpaceDepth(const Matrix4x4& mvp, Matrix4x4* converted)
 {
     if (Platform::Graphics::HostHomogeneousDepth())
     {
-        return mvp;
+        return &mvp;
     }
 
-    Matrix4x4 fixed = mvp;
+    *converted = mvp;
     for (u32 row = 0; row < 4; row++)
     {
-        fixed.m[row][2] = 0.5f * (fixed.m[row][2] + fixed.m[row][3]);
+        converted->m[row][2] = 0.5f * (converted->m[row][2] + converted->m[row][3]);
     }
-    return fixed;
+    return converted;
 }
 }
 
@@ -1082,9 +1093,9 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
         return false;
     }
 
-    // This renderer's clip space, on a copy: the matrix the caller holds is its own
-    const Matrix4x4 clipMvp = ClipSpaceDepth(*mvp);
-    mvp = &clipMvp;
+    // This renderer's clip space: the caller's matrix untouched, a converted copy only where the depth range needs
+    Matrix4x4 converted;
+    mvp = ClipSpaceDepth(*mvp, &converted);
 
     MakeShared();
     MakeEntries();
@@ -1182,7 +1193,9 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
         std::memcpy(alpha, g_noAlphaTest, sizeof(alpha));
     }
 
-    RigidQueued queued = {};
+    // Every field below is written, so `= {}` would only zero ~300 bytes this then overwrites, once per rigid draw of
+    // the frame (thousands of them)
+    RigidQueued queued;
     queued.entry = entry;
     queued.view = view;
     queued.state = state;
@@ -1277,9 +1290,9 @@ bool HostDrawSkinPacket(const u8* packet, u32 packetSize, u32 vertexCount, u32 s
         return false;
     }
 
-    // This renderer's clip space, on a copy (see ClipSpaceDepth)
-    const Matrix4x4 clipMvp = ClipSpaceDepth(*mvp);
-    mvp = &clipMvp;
+    // This renderer's clip space: the caller's matrix untouched, a converted copy only where the depth range needs
+    Matrix4x4 converted;
+    mvp = ClipSpaceDepth(*mvp, &converted);
 
     // A blend skin part with shapes the draw gives a weight: this frame's
     // offsets bake into a copy of the parsed vertexes, so the draw cannot use
@@ -1520,9 +1533,9 @@ bool HostDrawScreenModel(const HostScreenModel* model, const Matrix4x4* mvp, bgf
         return false;
     }
 
-    // This renderer's clip space, on a copy (see ClipSpaceDepth)
-    const Matrix4x4 clipMvp = ClipSpaceDepth(*mvp);
-    mvp = &clipMvp;
+    // This renderer's clip space: the caller's matrix untouched, a converted copy only where the depth range needs
+    Matrix4x4 converted;
+    mvp = ClipSpaceDepth(*mvp, &converted);
 
     FlushRigidQueue();
     MakeShared();

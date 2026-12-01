@@ -20,36 +20,49 @@ u8 ClampPixel(s32 value)
 
 void Predict(const PredictionBlock* block)
 {
+    // halfX, halfY and average are the call's, not the column's, so which of the four shapes this is and whether the
+    // average applies are decided once here rather than re-tested for every sample of the block. The expressions below
+    // are the same ones, in the same order, so the samples are unchanged
+    const bool bilinear = block->halfX != 0 && block->halfY != 0;
+    const bool halfAcross = block->halfX != 0;
+    const bool halfDown = block->halfY != 0;
+    const bool average = block->average != 0;
     for (u32 row = 0; row < block->height; row++)
     {
         const u8* top = block->plane + (block->y + row) * block->stride + block->x;
-        const u8* bottom = top + (block->halfY != 0 ? block->stride : 0);
+        const u8* bottom = top + (halfDown ? block->stride : 0);
         s16* out = block->out + row * block->outStride;
-        for (u32 column = 0; column < block->width; column++)
+        if (bilinear)
         {
-            u32 across = column + (block->halfX != 0 ? 1 : 0);
-            s32 value;
-            if (block->halfX != 0 && block->halfY != 0)
+            for (u32 column = 0; column < block->width; column++)
             {
-                value = (top[column] + top[across] + bottom[column] + bottom[across] + 2) >> 2;
+                s32 value = (top[column] + top[column + 1] + bottom[column] + bottom[column + 1] + 2) >> 2;
+                out[column] = static_cast<s16>(average ? (out[column] + value + 1) >> 1 : value);
             }
-            else if (block->halfX != 0)
+        }
+        else if (halfAcross)
+        {
+            for (u32 column = 0; column < block->width; column++)
             {
-                value = (top[column] + top[across] + 1) >> 1;
+                s32 value = (top[column] + top[column + 1] + 1) >> 1;
+                out[column] = static_cast<s16>(average ? (out[column] + value + 1) >> 1 : value);
             }
-            else if (block->halfY != 0)
+        }
+        else if (halfDown)
+        {
+            for (u32 column = 0; column < block->width; column++)
             {
-                value = (top[column] + bottom[column] + 1) >> 1;
+                s32 value = (top[column] + bottom[column] + 1) >> 1;
+                out[column] = static_cast<s16>(average ? (out[column] + value + 1) >> 1 : value);
             }
-            else
+        }
+        else
+        {
+            for (u32 column = 0; column < block->width; column++)
             {
-                value = top[column];
+                s32 value = top[column];
+                out[column] = static_cast<s16>(average ? (out[column] + value + 1) >> 1 : value);
             }
-            if (block->average != 0)
-            {
-                value = (out[column] + value + 1) >> 1;
-            }
-            out[column] = static_cast<s16>(value);
         }
     }
 }

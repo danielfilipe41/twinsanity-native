@@ -236,12 +236,16 @@ u64 ParticleBlendState(u32 blend)
 }
 
 // The particles', decals' and distortion's debug readings (the headless proof's): the vertices of the last draw and
-// an FNV-1a checksum of them
+// an FNV-1a checksum of them. The checksum is a byte pass over every vertex the frame built, and only the headless proof
+// reads it, so it is computed only while that proof asks for it (HostFxDebug_KeepChecksums): a game run does not pay for
+// it. The proof turns it on before its first draw
 struct FxDebug
 {
     u32 vertices;
     u32 checksum;
 };
+
+bool g_keepChecksums = false;
 
 FxDebug g_particleDebug = {0, 0};
 FxDebug g_decalDebug = {0, 0};
@@ -309,7 +313,7 @@ bool g_decalOtherChunk = false;
 const DecalType* g_decalType = nullptr;
 // The particle a record makes at a draw (see the file's header): whether it draws at all, and the instance it makes
 bool ParticleAt(const ParticleRecord& record, const HostParticleTable& table, const Matrix4x4& matrix, f32 time,
-                f32* uv, HostParticleInstance* out)
+                f32* uv, f32 across, f32 down, HostParticleInstance* out)
 {
     // The record's life at 64 steps (LifeSteps, src/game/particles.cpp): dead particles hold DeadParticle, blocks
     // never handed out hold FreeLifeScale with a spawn time far in the future, and neither can draw
@@ -369,11 +373,9 @@ bool ParticleAt(const ParticleRecord& record, const HostParticleTable& table, co
         {shape[4], shape[5]},
         {shape[0] + shape[2], shape[1] + shape[3]},
     };
-    // The screen's units a world unit takes along the camera's right and up, and the factor that puts the shape's x on
-    // the screen with the same size per unit as its y (the screen's x is squashed against its y)
-    f32 across = 0.0f;
-    f32 down = 0.0f;
-    ParticleScreenScale(&across, &down);
+    // The factor that puts the shape's x on the screen with the same size per unit as its y (the screen's x is
+    // squashed against its y). across and down are the draw's, computed once for the whole block: they come from the
+    // frame's view matrix, which every record of every block of the frame shares, and were a sqrt pair per record
     const f32 aspectFix = ShapeScreenRatio(across, down);
     f32* corners[4] = {out->clip00, out->clip01, out->clip11, out->clip10};
     for (u32 corner = 0; corner < 4; corner++)
@@ -448,6 +450,16 @@ u8* NextBlock(const HostParticleBlockHead* head)
 }
 
 // The particles', decals' and distortion's debug readings (the headless proof's)
+
+void Platform::Graphics::HostFxDebug_KeepChecksums(bool keep)
+{
+    g_keepChecksums = keep;
+}
+
+bool Platform::Graphics::HostFxDebug_KeepChecksums()
+{
+    return g_keepChecksums;
+}
 
 u32 Platform::Graphics::HostFxDebug_ParticleVertices()
 {
@@ -703,6 +715,11 @@ void DrawParticleBlock(u8* block, u8* table, const Matrix4x4* matrix, Material* 
     static std::vector<HostParticleInstance> instances;
     instances.clear();
     instances.reserve(BlockParticles);
+    // The screen's units a world unit takes along the camera's right and up: the frame's view matrix gives both, so
+    // they are worked out once here (two sqrt of three-lane dot products) rather than once per record below
+    f32 across = 0.0f;
+    f32 down = 0.0f;
+    ParticleScreenScale(&across, &down);
     for (u8* at = block; at != nullptr; at = NextBlock(HeadOf(at)))
     {
         const HostParticleBlockHead* blockHead = HeadOf(at);
@@ -711,7 +728,7 @@ void DrawParticleBlock(u8* block, u8* table, const Matrix4x4* matrix, Material* 
         for (u32 record = 0; record < count; record++)
         {
             HostParticleInstance instance;
-            if (ParticleAt(records[record], *host, *matrix, time, uv, &instance))
+            if (ParticleAt(records[record], *host, *matrix, time, uv, across, down, &instance))
             {
                 instances.push_back(instance);
             }
@@ -720,9 +737,10 @@ void DrawParticleBlock(u8* block, u8* table, const Matrix4x4* matrix, Material* 
 
     // What the headless proof reads: the geometry exactly as it was built
     g_particleDebug.vertices = static_cast<u32>(instances.size()) * 4;
-    g_particleDebug.checksum = instances.empty() ? 0u
-                                                 : HashBytes(5381u, instances.data(),
-                                                             instances.size() * sizeof(HostParticleInstance));
+    g_particleDebug.checksum = !g_keepChecksums || instances.empty()
+                                   ? 0u
+                                   : HashBytes(5381u, instances.data(),
+                                               instances.size() * sizeof(HostParticleInstance));
     if (!instances.empty())
     {
         const HostParticleInstance& first = instances.front();
@@ -931,16 +949,33 @@ void AgeDecal(const f32* place, const s32* frame, s32 variant, DecalLook* look)
 
 // The type a block belongs to: the game keeps a decal's type out of its block (the uv packet's rectangles are per
 // type), so the block's type list is searched for it
-u32 DecalTypeOf(const DecalData* decals, const DecalBlock* block)
+// The type each of a draw's blocks belongs to, built once by the draw (see DecalTypes): a block is in exactly one of
+// typeBlocks' lists, so one walk of all 16 lists answers every block the draw will ask about. Looking a block up by
+// scanning those lists instead -- as DecalTypeOf did, once per block per frame -- walked them all again for each block
+std::vector<const DecalBlock*> g_decalTypeBlock;
+std::vector<u32> g_decalTypeIndex;
+
+void DecalTypes(const DecalData* decals)
 {
+    g_decalTypeBlock.clear();
+    g_decalTypeIndex.clear();
     for (u32 type = 0; type < DecalData::MostTypes; type++)
     {
         for (const DecalBlock* at = decals->typeBlocks[type]; at != nullptr; at = at->next)
         {
-            if (at == block)
-            {
-                return type;
-            }
+            g_decalTypeBlock.push_back(at);
+            g_decalTypeIndex.push_back(type);
+        }
+    }
+}
+
+u32 DecalTypeOf(const DecalBlock* block)
+{
+    for (size_t index = 0; index < g_decalTypeBlock.size(); index++)
+    {
+        if (g_decalTypeBlock[index] == block)
+        {
+            return g_decalTypeIndex[index];
         }
     }
 
@@ -1046,11 +1081,20 @@ void DrawDecals(DecalData* decals)
         }
     }
 
+    // The two scales from the game's screen units to bgfx's clip space. The display's size is the same for every decal
+    // of the draw, so they are worked out once here rather than inside the per-corner loop, where they were two calls
+    // and two divisions per corner of every decal
+    const f32 scaleX = 2.0f / (static_cast<f32>(HostDisplayWidth()) * GsUnitsPerPixel);
+    const f32 scaleY = 2.0f / (static_cast<f32>(HostDisplayHeight()) * GsUnitsPerPixel);
+
     // Every key's list, a type material at a time (the PS2's DrawDecals: the list is emptied as it is drawn). The buffer
     // is kept between frames: it is rebuilt every one, and a fresh vector reserved each time was an allocation in the path
     static std::vector<StqVertex> vertices;
     vertices.clear();
     vertices.reserve(decals->count * 4);
+    // Which type each block is, worked out once for the whole draw (the alternative, per block, walked all 16 type
+    // lists looking for it)
+    DecalTypes(decals);
     for (u32 key = 0; key < DecalData::KeyCount; key++)
     {
         DecalBlock* block = decals->drawLists[key];
@@ -1058,7 +1102,7 @@ void DrawDecals(DecalData* decals)
         // lists again, and the step's own update (UpdateDecalsVU0) empties them before it re-lists the blocks
         for (; block != nullptr; block = block->drawNext)
         {
-            const u32 type = DecalTypeOf(decals, block);
+            const u32 type = DecalTypeOf(block);
             // The packet keeps two rows a type: the rectangle's first edge (its left and right ends, in S and T) and
             // its second. The default data's type 0 is {0.25, 0.25, 0.75, 0.25} and {0.25, 0.75, 0.75, 0.75} --
             // the top and bottom edges of a square -- not one rectangle's left, top, right and bottom: reading only
@@ -1141,9 +1185,8 @@ void DrawDecals(DecalData* decals)
                         break;
                     }
 
-                    // The corner in the game's screen coordinates, then bgfx's clip space (Y flips)
-                    const f32 scaleX = 2.0f / (static_cast<f32>(HostDisplayWidth()) * GsUnitsPerPixel);
-                    const f32 scaleY = 2.0f / (static_cast<f32>(HostDisplayHeight()) * GsUnitsPerPixel);
+                    // The corner in the game's screen coordinates, then bgfx's clip space (Y flips), the draw's two
+                    // scales being the ones above
                     const f32 x = (clip[0] - GsScreenMiddleUnits * clip[3]) * scaleX;
                     const f32 y = (GsScreenMiddleUnits * clip[3] - clip[1]) * scaleY;
                     // The page's rectangle: the type's two rows are its top and bottom edges (S low to high at the
@@ -1186,7 +1229,8 @@ void DrawDecals(DecalData* decals)
     }
 
     g_decalDebug.vertices = static_cast<u32>(vertices.size());
-    g_decalDebug.checksum =
-        vertices.empty() ? 0u : HashBytes(5381u, vertices.data(), vertices.size() * sizeof(StqVertex));
+    g_decalDebug.checksum = !g_keepChecksums || vertices.empty()
+                                ? 0u
+                                : HashBytes(5381u, vertices.data(), vertices.size() * sizeof(StqVertex));
 }
 }

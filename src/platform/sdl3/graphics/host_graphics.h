@@ -470,6 +470,11 @@ struct HostFxVertex
 
 // The vertices and an FNV-1a checksum of them from the last draw of each kind (for the headless proof;
 // particles_host.cpp and effects.cpp keep them)
+// The byte-pass checksums of the frame's particle, decal and distortion vertices are only computed while a caller asks
+// for them: the headless proof turns this on, and a game run leaves it off so it does not hash its own geometry
+void HostFxDebug_KeepChecksums(bool keep);
+bool HostFxDebug_KeepChecksums();
+
 u32 HostFxDebug_ParticleVertices();
 u32 HostFxDebug_ParticleChecksum();
 // The last draw's first record's projected place (its clip-space columns, w the projection's), what the placement

@@ -4,7 +4,7 @@ Each platform has its own document; this one holds what they all need.
 
 - [BUILD_LINUX.md](BUILD_LINUX.md) — the platform the port is developed on, OpenGL and Vulkan.
 - [BUILD_WINDOWS.md](BUILD_WINDOWS.md) — 32-bit MinGW, cross-built from Linux and run under Wine.
-- [BUILD_WEB.md](BUILD_WEB.md) — wasm32; compiles, does not link yet.
+- [BUILD_WEB.md](BUILD_WEB.md) — wasm32; links and runs in the browser, published to GitHub Pages.
 - [BUILD_PS2.md](BUILD_PS2.md) — the original decompilation build.
 
 ## Common requirements

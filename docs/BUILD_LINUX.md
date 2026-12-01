@@ -14,16 +14,40 @@ the only shared libraries left beside libc. `SDL_STATIC=0` links the system's sh
 
 ## bgfx, bx and bimg
 
-32-bit static libraries, built once:
+32-bit static libraries, built once. The two flags are not optional — see below:
 
 ```sh
 cd third_party/bgfx
-make config=release32 -C .build/projects/gmake-linux-gcc
+make config=release32 -C .build/projects/gmake-linux-gcc -B \
+  CXXFLAGS=-malign-double CPPFLAGS="-I$(cd ../.. && pwd)/tools/bgfx-vkpack"
 cd ../..
+python3 tools/check_bgfx_abi.py        # Init 128, VkSwapchainCreateInfoKHR 84
 ```
 
 That is Linux's renderer set: OpenGL and Vulkan (bgfx's desktop default also carries its WebGPU loader). They land in
 `third_party/bgfx/.build/linux32_gcc/bin`.
+
+**Both flags are required, and they pull in opposite directions.** This port compiles with `-malign-double`, because
+the retail data's layout needs it: `bgfx::Init` holds a `uint64_t`, and a library laid out with i386's 4-byte
+alignment puts every field after it four bytes early, so bgfx reads the game's callback as its allocator and aborts in
+`bx::alloc` before the first frame. But i386's default 4-byte alignment for a `uint64_t` is what `libvulkan.so` and
+every driver were built with, so the same flag also moves Vulkan's own structures:
+
+| | `sizeof(VkSwapchainCreateInfoKHR)` | `surface` at |
+|---|---|---|
+| `libvulkan.so` and the drivers | 84 | 12 |
+| `-malign-double` alone | 88 | 16 |
+
+A library built with the flag alone segfaults inside `libvulkan.so` on the first `vkCreateSwapchainKHR`: the loader
+reads the padding at 12 as the surface handle. `tools/bgfx-vkpack/` carries a `vulkan-local/vulkan.h` that includes
+bgfx's own vendored header under `#pragma pack(4)`, so Vulkan's structures keep the loader's layout while everything
+bgfx shares with the game (`bgfx::Init`, `bgfx::Caps`) keeps the 8-byte alignment the game needs. Putting that
+directory first on bgfx's include path is what the `CPPFLAGS` above does; the vendored headers stay untouched.
+`tools/check_bgfx_abi.py` reads both sizes back out of the archive's DWARF and fails when either is wrong.
+
+**This is Linux's problem only.** Windows' `vulkan-1.dll` is MSVC-built, and MSVC's x86 `uint64_t` is 8-byte aligned, so
+`-malign-double` already matches it (88 bytes) and [BUILD_WINDOWS.md](BUILD_WINDOWS.md) builds bgfx without the shim. The
+checker expects 84 on a Linux archive and 88 on a Windows one, told apart by the toolchain that built it.
 
 bgfx compiles its GL renderer for one profile at a time — defining both `BGFX_CONFIG_RENDERER_OPENGL` and
 `BGFX_CONFIG_RENDERER_OPENGLES` is a compile error — so an OpenGL ES platform (Android) takes:

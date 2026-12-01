@@ -200,6 +200,29 @@ def with_archive_inputs(lines, archives):
             for line in lines]
 
 
+def CheckBgfxAbi(archive, what):
+    """Refuses a libbgfx whose struct layout does not match this port's, as a build error rather than a crash at the first
+    vkCreateSwapchainKHR (bgfx_flags' docstring has the two layouts and why they pull in opposite directions). The sizes are
+    read back out of the archive's DWARF, so a library built without -malign-double and one built with it but without
+    tools/bgfx-vkpack are both caught. A release build of bgfx carries no debug info; then there is nothing to read and the
+    build goes on, which is also what a player's binary gets."""
+    if not archive.is_file():
+        return
+    try:
+        result = subprocess.run([sys.executable, str(HERE / "tools" / "check_bgfx_abi.py"), str(archive)],
+                                capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"configure: could not check {archive} ({error}); the build goes on", file=sys.stderr)
+        return
+    if result.returncode == 0:
+        return
+    for line in result.stdout.splitlines():
+        print(f"configure: {line}", file=sys.stderr)
+    raise SystemExit(f"configure: {what}'s bgfx has the wrong struct layout, so its Vulkan renderer would crash inside the "
+                     f"driver on the first frame. Rebuild it with -malign-double and -I<repo>/tools/bgfx-vkpack on its "
+                     f"include path (docs/BUILD_LINUX.md).")
+
+
 def bgfx_flags():
     """bgfx+bx+bimg compile and link flags for a 32-bit host build. The libraries are built once from third_party/
     (bgfx's GENie flow: genie --gcc=linux-gcc gmake, then make config=release32 in third_party/bgfx/.build/projects/
@@ -210,8 +233,18 @@ def bgfx_flags():
     needs): bgfx::Init holds a uint64_t member, so a library laid out with i386's 4-byte alignment puts every field after it
     four bytes early, and bgfx then reads the game's callback as its allocator and aborts in bx::alloc before the first frame.
     bimg needs CXXFLAGS/CFLAGS=-DASTCENC_POPCNT=0 as well: its astc-encoder calls _mm_popcnt_u64, which GCC declares only for
-    x86-64, so a 32-bit build of it does not compile otherwise."""
+    x86-64, so a 32-bit build of it does not compile otherwise.
+
+    CPPFLAGS=-I<repo>/tools/bgfx-vkpack must be passed with it, on Linux. The same -malign-double also moves Vulkan's own
+    structures off the layout libvulkan.so and every driver are built with (a VkSwapchainCreateInfoKHR of 88 bytes with
+    `surface` at 16, where the ELF loader reads the 84-byte one with `surface` at 12), so the first vkCreateSwapchainKHR
+    segfaults inside the loader. tools/bgfx-vkpack/vulkan-local/vulkan.h includes bgfx's own vendored header under
+    #pragma pack(4), which is the ELF loader's ABI, while the structures bgfx shares with this game (bgfx::Init, bgfx::Caps)
+    keep the 8-byte alignment it needs. Windows needs no shim: its vulkan-1.dll is MSVC-built, whose x86 uint64_t is
+    8-byte aligned already (see main_windows). `python3 tools/check_bgfx_abi.py` checks both sizes in the built archive,
+    expecting 84 for a Linux archive and 88 for a Windows one."""
     bgfx_lib = HERE / "third_party" / "bgfx" / ".build" / "linux32_gcc" / "bin"
+    CheckBgfxAbi(bgfx_lib / "libbgfxRelease.a", "this host build")
     cflags = ["-DBX_CONFIG_DEBUG=0",
               "-Ithird_party/bgfx/include", "-Ithird_party/bx/include", "-Ithird_party/bimg/include",
               "-Ithird_party/SDL/include"]
@@ -259,6 +292,7 @@ def main_windows():
     sdl_prefix = os.environ.get("SDL_PREFIX", mingw_sysroot.as_posix() if (mingw_sysroot / "include" / "SDL3").is_dir()
                                 else "third_party/SDL/install")
     bgfx_prefix = os.environ.get("BGFX_PREFIX", "third_party/bgfx/.build/win32_mingw-gcc")
+    CheckBgfxAbi(HERE / bgfx_prefix / "bin" / "libbgfxRelease.a", "this Windows build")
     # Direct3D 11 and 12 take DXBC, which only a shaderc built for Windows makes (tools/build_shaders.py --d3d); the
     # blobs are optional, so the build carries the renderers only when the generated headers are there
     # The blobs are one generated set (tools/build_shaders.py writes every shader in one run), so the build takes them only
