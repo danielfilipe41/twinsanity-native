@@ -835,34 +835,6 @@ enum RigidKind : u32
 u32 g_rigidQueueKind = RigidKindNone;
 
 
-// The sort's order: a submission's shared state first, so the draws that make one submission end up side by side. bgfx sorts the
-// frame's own submits by view, then blend, then programme (SortKey::encodeDraw), and keeps this order only as the tie-break inside
-// that -- so the view leads here too, and the programme comes before the texture: a texture run that crossed either boundary was going
-// to be taken apart anyway. What is left for this order to decide is which draws of one programme and blend state end up adjacent
-bool RigidLess(const RigidQueued& a, const RigidQueued& b)
-{
-    // The packet comes near the last (below), because it only has to keep one packet's draws adjacent, and sorting it first made every
-    // submit walk the packet order -- 87% of submits bound a different texture from the one before
-    if (a.view != b.view) return a.view < b.view;
-    if (a.program.idx != b.program.idx) return a.program.idx < b.program.idx;
-    if (a.texture.idx != b.texture.idx) return a.texture.idx < b.texture.idx;
-    if (a.state != b.state) return a.state < b.state;
-    if (a.blendFactor != b.blendFactor) return a.blendFactor < b.blendFactor;
-    if (a.minifiesThroughMips != b.minifiesThroughMips) return a.minifiesThroughMips < b.minifiesThroughMips;
-
-    // The two draws' packets, before the uniform run: a level's props share a handful of textures, so the draws that reach here
-    // are mostly different packets with the same programme, texture and state, and they settle on one integer rather than a
-    // 144-byte comparison. Everything a level's picture depends on is already equal above this line, and the order among
-    // draws that share it is no order (opaque and additive runs both commute), so this only moves the comparisons off the
-    // frame's lap: the bulk compare now runs for the repeats, which are the draws that merge anyway
-    if (a.entry != b.entry) return a.entry < b.entry;
-
-    // The six uniform blocks are contiguous and all the same width in both draws, so one comparison over the run of them orders
-    // them exactly as comparing each in turn did
-    const int order = std::memcmp(&a.alpha, &b.alpha, RigidUniformBytes);
-    return order < 0;
-}
-
 // Whether two draws make the same submission (everything but the matrix)
 bool RigidSame(const RigidQueued& a, const RigidQueued& b)
 {
@@ -999,6 +971,77 @@ void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceD
     }
 }
 
+// A queued draw's sort fields packed so the sort moves 32 bytes instead of the ~300-byte RigidQueued: the sort runs over these, then
+// the queue is permuted once. primary is view, programme, texture in that order of significance; secondary is blendFactor then
+// minifiesThroughMips. Integer order of the packed fields equals the field-by-field order
+struct RigidSortKey
+{
+    u64 primary;
+    u64 state;
+    u64 secondary;
+    u32 index;
+};
+
+// The sort's order: a submission's shared state first, so the draws that make one submission end up side by side. bgfx sorts the
+// frame's own submits by view, then blend, then programme (SortKey::encodeDraw), and keeps this order only as the tie-break inside
+// that -- so the view leads here too, and the programme comes before the texture: a texture run that crossed either boundary was going
+// to be taken apart anyway. What is left for this order to decide is which draws of one programme and blend state end up adjacent
+void SortRigidQueue()
+{
+    static std::vector<RigidSortKey> keys;
+    static std::vector<RigidQueued> sorted;
+
+    const size_t count = g_rigidQueue.size();
+    if (count < 2)
+    {
+        return;
+    }
+
+    keys.resize(count);
+    for (size_t i = 0; i < count; i++)
+    {
+        const RigidQueued& q = g_rigidQueue[i];
+        RigidSortKey& k = keys[i];
+        k.primary = (static_cast<u64>(q.view) << 32) | (static_cast<u64>(q.program.idx) << 16) | static_cast<u64>(q.texture.idx);
+        k.state = q.state;
+        k.secondary = (static_cast<u64>(q.blendFactor) << 1) | (q.minifiesThroughMips ? 1u : 0u);
+        k.index = static_cast<u32>(i);
+    }
+
+    const RigidQueued* queue = g_rigidQueue.data();
+    std::sort(keys.begin(), keys.end(),
+              [queue](const RigidSortKey& ka, const RigidSortKey& kb)
+              {
+                  // The packet comes near the last (below), because it only has to keep one packet's draws adjacent, and sorting it first made every
+                  // submit walk the packet order -- 87% of submits bound a different texture from the one before
+                  if (ka.primary != kb.primary) return ka.primary < kb.primary;
+                  if (ka.state != kb.state) return ka.state < kb.state;
+                  if (ka.secondary != kb.secondary) return ka.secondary < kb.secondary;
+
+                  const RigidQueued& a = queue[ka.index];
+                  const RigidQueued& b = queue[kb.index];
+
+                  // The two draws' packets, before the uniform run: a level's props share a handful of textures, so the draws that reach here
+                  // are mostly different packets with the same programme, texture and state, and they settle on one integer rather than a
+                  // 144-byte comparison. Everything a level's picture depends on is already equal above this line, and the order among
+                  // draws that share it is no order (opaque and additive runs both commute), so this only moves the comparisons off the
+                  // frame's lap: the bulk compare now runs for the repeats, which are the draws that merge anyway
+                  if (a.entry != b.entry) return a.entry < b.entry;
+
+                  // The six uniform blocks are contiguous and all the same width in both draws, so one comparison over the run of them orders
+                  // them exactly as comparing each in turn did
+                  return std::memcmp(&a.alpha, &b.alpha, RigidUniformBytes) < 0;
+              });
+
+    // Permute once: each element is copied a single time into the reused buffer, which then becomes the queue
+    sorted.resize(count);
+    for (size_t i = 0; i < count; i++)
+    {
+        sorted[i] = g_rigidQueue[keys[i].index];
+    }
+    std::swap(g_rigidQueue, sorted);
+}
+
 void FlushRigidQueue()
 {
     if (g_rigidQueue.empty())
@@ -1013,7 +1056,7 @@ void FlushRigidQueue()
     // ordered draws is already the frame's order and all one submission, so sorting it would only say so again
     if (g_rigidQueueKind != RigidKindOrdered)
     {
-        std::sort(g_rigidQueue.begin(), g_rigidQueue.end(), RigidLess);
+        SortRigidQueue();
     }
 
     // One instance allocation for the whole flush: the pool is a bump allocator that resets every frame, so a group asking for its own
