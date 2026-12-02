@@ -4,6 +4,7 @@
 #include "game/particles.h"
 #include "game/stream.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,7 +30,15 @@ constexpr u32 SkyResourceSize = 0x50;
 void* MakeResource(u32 id, u32 size)
 {
     void* memory = std::calloc(1, size);
-    static_cast<u32*>(memory)[1] = id;
+    if (memory == nullptr)
+    {
+        return nullptr;
+    }
+    // The ID is the header's second word: a block too small for it stays zeroed, without an ID
+    if (size >= 2 * sizeof(u32))
+    {
+        static_cast<u32*>(memory)[1] = id;
+    }
     return memory;
 }
 // The PS2 resources' bytes the null platform reads past instead of uploading (src/platform/ps2/renderer/resources.cpp): a
@@ -263,7 +272,14 @@ void Platform::Graphics::BeginLogicFrame()
 
 void* Platform::Graphics::AllocFrameMemory(u32 count, u32 size)
 {
-    return std::malloc(count * size);
+    // Multiplied wide: a u32 product wraps and would hand back a block too small for the request. On a 32-bit size_t a product
+    // past SIZE_MAX cannot be allocated, so it gets null the way a failed malloc does
+    const u64 bytes = static_cast<u64>(count) * size;
+    if (bytes > SIZE_MAX)
+    {
+        return nullptr;
+    }
+    return std::malloc(static_cast<size_t>(bytes));
 }
 
 void Platform::Graphics::FinishFrame()

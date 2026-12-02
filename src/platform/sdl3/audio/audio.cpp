@@ -459,11 +459,12 @@ s32 Platform::Audio::StreamMusic(s32 file, s32 channel, u32 voiceAndGroup, u16 p
     std::vector<u8> prepared;
     // TEMPORARY probe (TWINSANITY_TEST_AUDIO=1): how long the track's region takes to read, which is the game's thread parked while
     // the menu's music waits
-    const u64 before = std::getenv("TWINSANITY_TEST_AUDIO") != nullptr
+    static const bool testAudio = std::getenv("TWINSANITY_TEST_AUDIO") != nullptr;
+    const u64 before = testAudio
                            ? Platform::Time::Ticks() / (Platform::Time::TicksPerSecond / 1000)
                            : 0;
     Module().PrepareStream(file, &prepared);
-    if (std::getenv("TWINSANITY_TEST_AUDIO") != nullptr)
+    if (testAudio)
     {
         const u64 after = Platform::Time::Ticks() / (Platform::Time::TicksPerSecond / 1000);
         std::fprintf(stderr, "audio: [%llu ms] stream read %u bytes took %llu ms\n", static_cast<unsigned long long>(after),

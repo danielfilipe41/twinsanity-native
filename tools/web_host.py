@@ -9,16 +9,18 @@ anywhere on disk (the player's documents folder, say) and exposes it as disc.iso
     python tools/web_host.py                                  # build/web, with disc.iso/disc.bin beside the page
     python tools/web_host.py --iso ~/Documents/game.iso       # that image, at any path
     python tools/web_host.py --root build/web --port 8765 --bind 0.0.0.0
+    python tools/web_host.py --precompress                    # also write game.js.br/.gz etc. beside the page
 
 Any static host does as well, as long as it answers Range requests and sends game.wasm as application/wasm: nginx and
 Apache do, `python -m http.server` does for Ranges but sends .wasm as application/octet-stream, which the browser
 refuses to compile as a module (this server sends the right types).
 """
 import argparse
+import gzip
 import mimetypes
-import os
 import sys
 import urllib.parse
+from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,6 +44,10 @@ TYPES = {
 }
 # The page and the module it loads are rebuilt often: a cached copy would run last build's game against this build's wasm
 UNCACHED = {".html", ".js", ".mjs", ".wasm"}
+# Text that compresses well: a name.br or name.gz beside one of these is sent in its place when the client takes it
+COMPRESSIBLE = {".html", ".js", ".mjs", ".wasm", ".css", ".json"}
+# (Content-Encoding, sibling suffix), in the order preferred
+CODINGS = (("br", ".br"), ("gzip", ".gz"))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -68,14 +74,57 @@ class Handler(BaseHTTPRequestHandler):
             resolved = index if index.is_file() else resolved / "game.html"
         return resolved if resolved.is_file() else None
 
-    def Headers(self, status: int, path: Path, size: int, start: int, end: int):
+    def Accepts(self, coding: str) -> bool:
+        """Whether Accept-Encoding offers the coding; q=0 refuses it."""
+        for item in (self.headers.get("Accept-Encoding") or "").split(","):
+            name, _, params = item.partition(";")
+            if name.strip().lower() == coding:
+                return params.replace(" ", "").lower() not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
+        return False
+
+    def Served(self, path: Path):
+        """The file to read for path, and its Content-Encoding (None for the plain file). A precompressed sibling is used
+        only when the client takes its coding and it is at least as new as path. A Range request always gets the plain
+        bytes, since a range is of the file as stored."""
+        if self.headers.get("Range") or path.suffix.lower() not in COMPRESSIBLE:
+            return path, None
+        for coding, suffix in CODINGS:
+            sibling = path.with_name(path.name + suffix)
+            if self.Accepts(coding) and sibling.is_file() and sibling.stat().st_mtime_ns >= path.stat().st_mtime_ns:
+                return sibling, coding
+        return path, None
+
+    def NotModified(self, etag: str, mtime_ns: int) -> bool:
+        """Whether a conditional request gets 304: If-None-Match decides when sent, else If-Modified-Since."""
+        inm = self.headers.get("If-None-Match")
+        if inm is not None:
+            tags = [tag.strip() for tag in inm.split(",")]
+            return "*" in tags or any(tag.removeprefix("W/") == etag for tag in tags)
+        ims = self.headers.get("If-Modified-Since")
+        if ims:
+            try:
+                since = parsedate_to_datetime(ims).timestamp()
+            except (TypeError, ValueError):
+                return False
+            # Last-Modified has whole seconds, so compare at that precision
+            return mtime_ns // 1_000_000_000 <= since
+        return False
+
+    def Headers(self, status: int, path: Path, size: int, start: int, end: int, etag: str, mtime_ns: int, coding):
+        """Headers for path (its type is path's, even when the bytes are a precompressed sibling's)."""
         self.send_response(status)
         self.send_header("Content-Type", self.ContentType(path))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", formatdate(mtime_ns / 1_000_000_000, usegmt=True))
+        if path.suffix.lower() in COMPRESSIBLE:
+            self.send_header("Vary", "Accept-Encoding")
+        if coding:
+            self.send_header("Content-Encoding", coding)
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Content-Length", str(end - start + 1))
-        else:
+        elif status == 200:
             self.send_header("Content-Length", str(size))
         if path.suffix.lower() in UNCACHED:
             self.send_header("Cache-Control", "no-cache")
@@ -108,21 +157,21 @@ class Handler(BaseHTTPRequestHandler):
             return (None, None)
         return (start, end)
 
-    def do_HEAD(self):
+    def Respond(self, body: bool):
         path = self.Resolve()
         if path is None:
             self.send_error(404)
             return
-        size = os.path.getsize(path)
-        self.Headers(200, path, size, 0, size - 1)
-
-    def do_GET(self):
-        path = self.Resolve()
-        if path is None:
-            self.send_error(404)
+        served, coding = self.Served(path)
+        stat = served.stat()
+        size, mtime_ns = stat.st_size, stat.st_mtime_ns
+        # A precompressed copy is a different representation, so its tag says which coding it is
+        etag = f'"{size:x}-{mtime_ns:x}{"-" + coding if coding else ""}"'
+        if self.NotModified(etag, mtime_ns):
+            self.Headers(304, path, size, 0, size - 1, etag, mtime_ns, coding)
             return
-        size = os.path.getsize(path)
-        asked = self.Range(size)
+        # HEAD ignores Range, as it always has
+        asked = self.Range(size) if body else None
         if asked == (None, None):
             self.send_response(416)
             self.send_header("Content-Range", f"bytes */{size}")
@@ -131,10 +180,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         start, end = asked if asked else (0, size - 1)
         status = 206 if asked else 200
-        self.Headers(status, path, size, start, end)
+        self.Headers(status, path, size, start, end, etag, mtime_ns, coding)
+        if not body:
+            return
         remaining = end - start + 1
         try:
-            with open(path, "rb") as file:
+            with open(served, "rb") as file:
                 file.seek(start)
                 while remaining > 0:
                     chunk = file.read(min(1 << 20, remaining))
@@ -145,6 +196,12 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             # The page navigated away or the game stopped reading: nothing left to send
             pass
+
+    def do_HEAD(self):
+        self.Respond(False)
+
+    def do_GET(self):
+        self.Respond(True)
 
     def do_POST(self):
         # A run's log, sent by the page's own button: a phone's log panel cannot be copied out by hand mid-run, and the frame
@@ -180,18 +237,47 @@ def FindImage(root: Path, asked):
     return None
 
 
+def Precompress(root: Path) -> None:
+    """Writes name.gz (stdlib gzip) and name.br (when the brotli module is installed) beside each compressible file under
+    root. A sibling already at least as new as its source is kept as it is."""
+    try:
+        import brotli
+    except ImportError:
+        brotli = None
+        print("precompress: brotli module not installed, writing .gz only (pip install brotli for .br)")
+    for source in sorted(root.rglob("*")):
+        if not source.is_file() or source.suffix.lower() not in COMPRESSIBLE:
+            continue
+        data = source.read_bytes()
+        for coding, suffix in CODINGS:
+            target = source.with_name(source.name + suffix)
+            if target.is_file() and target.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+                continue
+            if coding == "br":
+                if brotli is None:
+                    continue
+                out = brotli.compress(data, quality=11)
+            else:
+                out = gzip.compress(data, compresslevel=9)
+            target.write_bytes(out)
+            print(f"precompress: {target} ({len(data)} -> {len(out)} bytes)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(DEFAULT_ROOT), help=f"the web build to serve (default {DEFAULT_ROOT})")
     parser.add_argument("--iso", default=None, help="the disc image to play, exposed as disc.iso (default: disc.iso/disc.bin beside the page)")
     parser.add_argument("--port", type=int, default=8765, help="port to listen on (default 8765)")
     parser.add_argument("--bind", default="127.0.0.1", help="address to bind, 0.0.0.0 to let others play (default 127.0.0.1)")
+    parser.add_argument("--precompress", action="store_true", help="write name.br and name.gz beside the .html/.js/.wasm/.css/.json files under --root, skipping the ones already up to date, and serve them to clients that take them")
     args = parser.parse_args()
 
     root = Path(args.root).expanduser().resolve()
     if not (root / "game.html").is_file():
         raise SystemExit(f"{root} has no game.html: build the page with `DATA=runtime PLATFORM=web python3 configure.py`"
                          " and `ninja game` in this tree")
+    if args.precompress:
+        Precompress(root)
     handler = type("BoundHandler", (Handler,), {"root": root, "image": FindImage(root, args.iso)})
 
     server = ThreadingHTTPServer((args.bind, args.port), handler)

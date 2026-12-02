@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Builds build/SLES_525.68.elf the same way on Linux and Windows: configure.py first when build.ninja is missing or was
-written on another system, then ninja (the one on the path, else the virtual environment's from requirements.txt).
+"""Builds build/SLES_525.68.elf the same way on Linux and Windows: configure.py first when build.ninja is missing or its
+"# config:" header differs from what this run would configure (system, PLATFORM, DATA, ...), then ninja (the one on the path, else the virtual environment's from requirements.txt).
 
     python tools/build.py [ninja arguments...]     build (the default target, or the ones given)
     python tools/build.py --matching               the asm alone must give the retail load image back (ninja check), then the
@@ -35,16 +35,22 @@ def ninja():
         raise SystemExit("No ninja: install it (pip install -r requirements.txt puts one in .venv) or put it on the path")
 
 
+def signature(matching):
+    """The "# config:" line configure.py would write for the environment this run passes on (configure.py is the one place
+    that knows which inputs matter: the platform, target, DATA/WEBGPU/PROFILE, --matching, the toolchain overrides)."""
+    result = subprocess.run(PYTHON + ["configure.py", "--signature"] + (["--matching"] if matching else []), cwd=HERE,
+                            check=True, capture_output=True, text=True)
+    return result.stdout.strip()
+
+
 def configured_for(matching):
     path = HERE / "build.ninja"
     if not path.exists():
         return False
 
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.startswith(f"# host: {os.name}\n"):
-        return False
-
-    return ("configure.py --matching" in text) == matching
+    with path.open(encoding="utf-8", errors="replace") as file:
+        header = [file.readline().rstrip("\n") for _ in range(2)]
+    return header[1] == signature(matching)
 
 
 def configure(matching):

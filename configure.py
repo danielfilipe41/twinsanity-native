@@ -48,6 +48,30 @@ CXXFLAGS = (["-march=r5900", "-mabi=n32", "-msingle-float", "-mno-abicalls", "-G
              "-fno-delete-null-pointer-checks", "-Wall", "-Wno-invalid-offsetof"] + CALL_SAVED_FPRS +
             ["-Iinclude", f"-I{PS2SDK}/ee/include", f"-I{PS2SDK}/common/include"])
 
+# NAME=value arguments set the environment variables below, so a ninja rule can pass them on every shell (inline VAR=x cmd is
+# no cmd.exe syntax). --signature prints the configuration line tools/build.py compares build.ninja's header with
+for _arg in sys.argv[1:]:
+    if "=" in _arg and not _arg.startswith("-"):
+        os.environ[_arg.split("=", 1)[0]] = _arg.split("=", 1)[1]
+
+# Every input that changes what build.ninja says: the header of each writer (and tools/build.py) records them, with the defaults
+# resolved so that the generator re-running itself with the values spelled out writes the same header
+_SIGNATURE_ENV = ["CXX", "EMXX", "SDL_STATIC", "SDL_PREFIX", "BGFX_PREFIX", "BGFX_WEB_PREFIX"]
+
+
+def config_signature(matching=False):
+    platform = os.environ.get("PLATFORM", "ps2")
+    parts = [f"os={os.name}", f"platform={platform}"]
+    if platform in ("null", "sdl3"):
+        parts.append("target=" + os.environ.get("TARGET", "windows" if os.name == "nt" else "linux"))
+    else:
+        matching = matching and platform == "ps2"
+    parts.append(f"matching={int(matching)}")
+    parts += [f"{name.lower()}={os.environ.get(name, '')}" for name in ("DATA", "WEBGPU", "PROFILE")]
+    parts += [f"{name}={os.environ[name]}" for name in _SIGNATURE_ENV if name in os.environ]
+    return "# config: " + " ".join(parts)
+
+
 PLATFORM = os.environ.get("PLATFORM", "ps2")
 TARGET = os.environ.get("TARGET", "windows" if os.name == "nt" else "linux")
 WINDOWS = TARGET == "windows"
@@ -255,13 +279,14 @@ def bgfx_flags():
 
 # wasm32 is 32-bit, so the retail pointer layouts hold, but there is no -m32 and no fixed load base: em++ makes a relocatable
 # module. -ffp-contract=off and -fno-delete-null-pointer-checks are the retail arithmetic's, as on the other hosts. SDL3
-# comes from the emsdk's port (-sUSE_SDL=3) rather than third_party/SDL: it carries the Emscripten backend
-WEB_CXXFLAGS = ["-O2", "-std=gnu++26", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-fno-common",
+# comes from the emsdk's port (-sUSE_SDL=3) rather than third_party/SDL: it carries the Emscripten backend. No -flto: the
+# WEBGPU=1 build linked with it stops at start-up with "RuntimeError: unreachable" inside libc's printf_core and fopen
+WEB_CXXFLAGS = ["-O3", "-std=gnu++26", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-fno-common",
                 # wasm SIMD128: the game's vector and colour loops are the arithmetic that carries the load (asset parsing,
                 # texture converts, the renderer's transforms), and the browser has had it as a baseline feature for years
                 "-msimd128",
                 "-fno-strict-aliasing", "-ffunction-sections", "-ffp-contract=off", "-fno-delete-null-pointer-checks",
-                "-Wall", "-Wno-invalid-offsetof", "-fno-omit-frame-pointer", "-Iinclude", "-Iinclude/host",
+                "-Wall", "-Wno-invalid-offsetof", "-Iinclude", "-Iinclude/host",
                 "-Ithird_party/miniz",
                 "-Ithird_party/bgfx/include", "-Ithird_party/bx/include", "-Ithird_party/bimg/include",
                 "-sUSE_SDL=3"]
@@ -326,6 +351,7 @@ def main_windows():
             "-static", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic"]
     lines = [
         "# host platform: sdl3 (windows, 32-bit MinGW)",
+        config_signature(),
         "ninja_required_version = 1.10",
         f"cxx = {cxx}",
         f"cxxflags = {command(cflags)}",
@@ -338,16 +364,16 @@ def main_windows():
         "  description = CXX $in",
         "rule link",
         # PE's leading underscore and the retail asm labels spell some symbols differently: pe_link bridges them
-        "  command = python3 tools/pe_link.py --nm " + cxx_name.replace("g++", "nm") + " -- $cxx -o $out $in $ldflags",
+        f"  command = {quote(sys.executable)} tools/pe_link.py --nm " + cxx_name.replace("g++", "nm") + " -- $cxx -o $out $in $ldflags",
         "  description = LINK $out",
         "rule hostdata",
-        "  command = python3 tools/host_data.py --coff --file $in $out.host.s && $cxx -c $out.host.s -o $out",
+        f"  command = {quote(sys.executable)} tools/host_data.py --coff --file $in $out.host.s && $cxx -c $out.host.s -o $out",
         "  description = HOSTDATA $in",
         "rule asmhost",
         "  command = $cxx -c -o $out $in",
         "  description = ASM $in",
         "rule configure",
-        f"  command = PLATFORM=sdl3 TARGET=windows{' DATA=runtime' if RUNTIME_DATA else ''} python3 configure.py",
+        f"  command = {quote(sys.executable)} configure.py PLATFORM=sdl3 TARGET=windows{' DATA=runtime' if RUNTIME_DATA else ''}",
         "  generator = 1",
         "",
     ]
@@ -417,6 +443,7 @@ def main_web():
     cxx = command([os.environ.get("EMXX", "em++")])
     lines = [
         "# host platform: web (wasm32, Emscripten)",
+        config_signature(),
         "ninja_required_version = 1.10",
         f"cxx = {cxx}",
         f"cxxflags = {command(WEB_CXXFLAGS + (RUNTIME_DATA_FLAGS if RUNTIME_DATA else []))}",
@@ -431,11 +458,14 @@ def main_web():
                                           # prototypes differ between files, and wasm's typed indirect calls reject
                                           # the mismatch where the x86 builds silently tolerate it
                                           '-sEMULATE_FUNCTION_POINTER_CASTS=1',
-                                          # Function names in the module, so a stack trace from a run names what stopped instead of
-                                          # "wasm-function[3286]": the difference between a report that can be acted on and one that
-                                          # cannot, for a few hundred kilobytes over the wire (nothing at run time). The WebGPU
-                                          # build is already paying Asyncify's rewrite, so it leaves the names out
-                                          *([] if WEBGPU else ['--profiling-funcs']),
+                                          # Function names stay out of the module (--profiling-funcs adds a few hundred
+                                          # kilobytes) unless PROFILE=1 asks for them. --emit-symbol-map writes
+                                          # game.js.symbols beside the page instead: it maps the "wasm-function[3286]" in a
+                                          # stack trace a user reports to the C++ name, so the report can still be acted on
+                                          '--emit-symbol-map',
+                                          # Start-up footprint (the game's retail heap and the page's file system), so the
+                                          # first seconds do not pay for a run of memory.grow; ALLOW_MEMORY_GROWTH covers the rest
+                                          '-sINITIAL_MEMORY=256MB',
                                           '-sINVOKE_RUN=0', '-sFORCE_FILESYSTEM=1', '-lidbfs.js',
                                           '-sEXPORTED_RUNTIME_METHODS=callMain,FS,IDBFS,HEAPU8', '--shell-file', 'web/shell.html'] +
                                 (['--profiling-funcs'] if PROFILE else []) +
@@ -445,8 +475,11 @@ def main_web():
                                 # suspend inside a promising call, and the page's frames come from emscripten_set_main_loop's
                                 # callback, which is not one, so a JSPI build stops dead at the second frame. Asyncify rewrites
                                 # the module (bigger, and slower) and can suspend anywhere, which is the shape bgfx's own
-                                # Emscripten paths expect (emscripten_has_asyncify)
-                                (['-sASYNCIFY'] if WEBGPU else []) +
+                                # Emscripten paths expect (emscripten_has_asyncify). It stays whole-module: -sASYNCIFY_ADVISE says about 1100 functions
+                                # can unwind, because the paths from main to the renderer's waits go through virtual calls and
+                                # the retail code's function pointers, so ASYNCIFY_IGNORE_INDIRECT with an ADD list could not be
+                                # proved complete and a miss is an "unreachable" at start-up
+                                (['-sASYNCIFY', '-sASYNCIFY_STACK_SIZE=65536'] if WEBGPU else []) +
                                 web_bgfx_flags())}",
         "",
         "rule cxx",
@@ -466,8 +499,8 @@ def main_web():
         "rule configure",
         # The flags this build was configured with, so ninja's own re-run of the generator (when this script is newer than
         # build.ninja) writes the same build again instead of quietly dropping them
-        f"  command = PLATFORM=web{' DATA=runtime' if RUNTIME_DATA else ''}"
-        f"{' WEBGPU=1' if WEBGPU else ''}{' PROFILE=1' if PROFILE else ''} {quote(sys.executable)} configure.py",
+        f"  command = {quote(sys.executable)} configure.py PLATFORM=web{' DATA=runtime' if RUNTIME_DATA else ''}"
+        f"{' WEBGPU=1' if WEBGPU else ''}{' PROFILE=1' if PROFILE else ''}",
         "  generator = 1",
         "",
     ]
@@ -538,6 +571,7 @@ def main_host():
     bgfx_cflags, bgfx_libs = bgfx_flags() if PLATFORM == "sdl3" else ([], [])
     lines = [
         f"# host platform: {PLATFORM}",
+        config_signature(),
         "ninja_required_version = 1.10",
         f"cxx = {cxx}",
         f"cxxflags = {command(HOST_CXXFLAGS + RUNTIME_DATA_FLAGS + sdl_cflags + bgfx_cflags)}",
@@ -562,7 +596,7 @@ def main_host():
         "rule configure",
         # The platform and target this build was configured with: ninja re-runs this when configure.py changes, and a bare
         # `python3 configure.py` would fall back to the PS2 build
-        f"  command = PLATFORM={PLATFORM} TARGET={TARGET}{' DATA=runtime' if RUNTIME_DATA else ''} python3 configure.py",
+        f"  command = {quote(sys.executable)} configure.py PLATFORM={PLATFORM} TARGET={TARGET}{' DATA=runtime' if RUNTIME_DATA else ''}",
         "  generator = 1",
         "",
     ]
@@ -608,7 +642,7 @@ def main_host():
     elif (HERE / "asm" / "data").is_dir():
         lines += [
             "rule hostdata",
-            "  command = python3 tools/host_data.py --file $in $out.host.s && "
+            f"  command = {quote(sys.executable)} tools/host_data.py --file $in $out.host.s && "
             "$cxx -m32 -c $out.host.s -o $out",
             "  description = HOSTDATA $in",
         ]
@@ -788,6 +822,9 @@ def main_host():
 
 
 def main():
+    if "--signature" in sys.argv[1:]:
+        print(config_signature("--matching" in sys.argv[1:]))
+        return
     if WEB:
         main_web()
         return
@@ -814,6 +851,7 @@ def main():
     libs = "" if matching else " ".join("-l" + lib for lib in LIBRARIES)
     lines = [
         f"# host: {os.name}",
+        config_signature(matching),
         "ninja_required_version = 1.10",
         f"as = {command([local_config.ee_tool('as')])}",
         f"cxx = {command([local_config.ee_tool('g++')])}",

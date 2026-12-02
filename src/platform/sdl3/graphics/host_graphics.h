@@ -11,6 +11,7 @@
 #include <bgfx/bgfx.h>
 
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
@@ -33,10 +34,17 @@ inline void* Allocate(std::size_t bytes)
 {
     const std::size_t size = bytes != 0 ? bytes : 1;
 #if defined(_WIN32)
-    return ::_aligned_malloc(size, Alignment);
+    void* memory = ::_aligned_malloc(size, Alignment);
 #else
-    return std::malloc(size);
+    void* memory = std::malloc(size);
 #endif
+    // Out of memory is fatal here, as bgfx_context.cpp's fatal callback does it: the resources' callers do not expect null
+    if (memory == nullptr)
+    {
+        std::fprintf(stderr, "host memory: out of memory allocating %zu bytes\n", size);
+        std::abort();
+    }
+    return memory;
 }
 
 inline void* AllocateZeroed(std::size_t count, std::size_t size)

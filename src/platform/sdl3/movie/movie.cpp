@@ -13,6 +13,7 @@
 #include "platform/files.h"
 #include "platform/movie.h"
 
+#include <algorithm>
 #include <bgfx/bgfx.h>
 
 #include <chrono>
@@ -103,6 +104,8 @@ struct HostPlayer
     bool hasCurrent = false;
     std::vector<u8> rgba;
     u32 lastChecksum = 0;
+    // lastChecksum is only read by debug/test code: hashed from rgba on demand instead of every picture
+    bool checksumDirty = false;
     u32 presented = 0;
     bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
     u32 textureWidth = 0;
@@ -170,9 +173,11 @@ void ConvertYuvToRgba(const HostMovie::YuvFrame& frame, std::vector<u8>* rgba)
 {
     u32 width = frame.width;
     u32 height = frame.height;
-    rgba->assign(static_cast<size_t>(width) * height * 4, 0);
+    // Every byte is written below, so only the invalid-input path needs the zero fill
+    rgba->resize(static_cast<size_t>(width) * height * 4);
     if (width == 0 || height == 0 || frame.pixels.size() < static_cast<size_t>(width) * height)
     {
+        std::fill(rgba->begin(), rgba->end(), static_cast<u8>(0));
         return;
     }
     const u8* yPlane = frame.pixels.data();
@@ -291,16 +296,16 @@ void PushMoviePcm(HostPlayer* host)
     }
 
     const auto* raw = reinterpret_cast<const s16*>(host->audioBody.data());
-    std::vector<s16> stereo;
-    stereo.reserve(static_cast<size_t>(blocks) / MoviePcmChannels * blockSamples * MoviePcmChannels);
+    std::vector<s16> stereo(static_cast<size_t>(blocks) / MoviePcmChannels * blockSamples * MoviePcmChannels);
+    size_t outIndex = 0;
     for (u32 pair = 0; pair + 1 < blocks; pair += 2)
     {
         const s16* leftBlock = raw + static_cast<size_t>(pair) * blockSamples;
         const s16* rightBlock = raw + static_cast<size_t>(pair + 1) * blockSamples;
         for (u32 sample = 0; sample < blockSamples; sample++)
         {
-            stereo.push_back(leftBlock[sample]);
-            stereo.push_back(rightBlock[sample]);
+            stereo[outIndex++] = leftBlock[sample];
+            stereo[outIndex++] = rightBlock[sample];
         }
     }
     if (!stereo.empty())
@@ -540,7 +545,7 @@ void Platform::Movie::QueuePicture(Player* player)
     }
     host->queued--;
     ConvertYuvToRgba(host->current, &host->rgba);
-    host->lastChecksum = Fnv1a(host->rgba.data(), static_cast<u32>(host->rgba.size()));
+    host->checksumDirty = true;
     host->presented++;
     if (!GpuReady() || host->current.width == 0 || host->current.height == 0)
     {
@@ -636,6 +641,11 @@ void Platform::Movie::Close(Player* player)
     host->audioBody.clear();
     host->audioBody.shrink_to_fit();
     host->audioHeaderBytes = 0;
+    if (host->checksumDirty)
+    {
+        host->lastChecksum = Fnv1a(host->rgba.data(), static_cast<u32>(host->rgba.size()));
+        host->checksumDirty = false;
+    }
     host->rgba.clear();
     host->rgba.shrink_to_fit();
     host->opened = false;
@@ -648,7 +658,13 @@ void Platform::Movie::Close(Player* player)
 
 u32 HostMovieDebug_LastChecksum(const Platform::Movie::Player* player)
 {
-    return AsHost(player)->lastChecksum;
+    HostPlayer* host = AsHost(const_cast<Platform::Movie::Player*>(player));
+    if (host->checksumDirty)
+    {
+        host->lastChecksum = Fnv1a(host->rgba.data(), static_cast<u32>(host->rgba.size()));
+        host->checksumDirty = false;
+    }
+    return host->lastChecksum;
 }
 
 u32 HostMovieDebug_LastYuvChecksum(const Platform::Movie::Player* player)

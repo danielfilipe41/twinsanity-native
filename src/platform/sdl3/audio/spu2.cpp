@@ -129,6 +129,21 @@ constexpr s32 UpCoefficients[ResampleTaps] = {
 #undef DOUBLED
 };
 
+// The only nonzero odd tap is the center, so the resamplers sum the even taps and this one tap
+constexpr u32 ResampleCenterTap = 19;
+constexpr bool ResampleTablesSparse()
+{
+    for (u32 tap = 1; tap < ResampleTaps; tap += 2)
+    {
+        if (tap != ResampleCenterTap && (DownCoefficients[tap] != 0 || UpCoefficients[tap] != 0))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(ResampleTablesSparse(), "resample taps: odd taps other than the center must be zero");
+
 // The noise generator's two tables: where the next bit comes from, and how the clock frays
 constexpr u8 NoiseAdd[64] = {1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0,
                              0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1};
@@ -645,11 +660,14 @@ s32 ReverbIndex(const Core& core, u32 cycles, s32 offset)
 s32 SdlAudio::Spu2::Device::Downsample(Core& core, bool right)
 {
     s32 index = (static_cast<s32>(core.resamplePosition) - static_cast<s32>(ResampleTaps)) & 63;
+    const s16* samples = core.downsample[right ? 1 : 0] + index;
     s32 out = 0;
-    for (u32 tap = 0; tap < ResampleTaps; tap++)
+    // Even taps only, plus the center tap: the odd taps in between are zero
+    for (u32 tap = 0; tap < ResampleTaps; tap += 2)
     {
-        out += core.downsample[right ? 1 : 0][index + tap] * DownCoefficients[tap];
+        out += samples[tap] * DownCoefficients[tap];
     }
+    out += samples[ResampleCenterTap] * DownCoefficients[ResampleCenterTap];
 
     return Saturate(out >> 15);
 }
@@ -657,14 +675,19 @@ s32 SdlAudio::Spu2::Device::Downsample(Core& core, bool right)
 void SdlAudio::Spu2::Device::Upsample(Core& core, s32& left, s32& right)
 {
     s32 index = (static_cast<s32>(core.resamplePosition) - static_cast<s32>(ResampleTaps)) & 63;
+    const s16* leftSamples = core.upsample[0] + index;
+    const s16* rightSamples = core.upsample[1] + index;
     s32 leftOut = 0;
     s32 rightOut = 0;
-    for (u32 tap = 0; tap < ResampleTaps; tap++)
+    // Even taps only, plus the center tap: the odd taps in between are zero
+    for (u32 tap = 0; tap < ResampleTaps; tap += 2)
     {
         const s32 coefficient = UpCoefficients[tap];
-        leftOut += core.upsample[0][index + tap] * coefficient;
-        rightOut += core.upsample[1][index + tap] * coefficient;
+        leftOut += leftSamples[tap] * coefficient;
+        rightOut += rightSamples[tap] * coefficient;
     }
+    leftOut += leftSamples[ResampleCenterTap] * UpCoefficients[ResampleCenterTap];
+    rightOut += rightSamples[ResampleCenterTap] * UpCoefficients[ResampleCenterTap];
 
     left = Saturate(leftOut >> 15);
     right = Saturate(rightOut >> 15);

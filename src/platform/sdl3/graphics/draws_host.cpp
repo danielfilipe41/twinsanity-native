@@ -1441,27 +1441,37 @@ bool HostDrawSkinPacket(const u8* packet, u32 packetSize, u32 vertexCount, u32 s
             // back a non-null, shorter buffer, so a request that comes back short must not be written into at all
             if (bgfx::getAvailTransientVertexBuffer(mesh.vertexCount, SkinLayout()) != mesh.vertexCount)
             {
-                return false;  // the frame's transient pool is full: nothing to draw with
-            }
-
-            bgfx::TransientVertexBuffer bound;
-            bgfx::allocTransientVertexBuffer(&bound, mesh.vertexCount, SkinLayout());
-
-            // The cached upload holds the mesh without shapes (a cache entry outlives the frame's weights): this draw's own offsets
-            // are baked into the pool's copy of it, in place, so a shaped draw copies its vertexes once rather than three times (out
-            // of the entry, into a baked copy, and into the pool)
-            if (parsedCopy)
-            {
-                std::memcpy(bound.data, entry->skinVertices.data(), entry->skinVertices.size());
+                // Pool full: the draw still lands, in the entry's unshaped (bind pose) upload, rather than vanishing
+                static bool logged = false;
+                if (!logged)
+                {
+                    logged = true;
+                    std::fprintf(stderr, "skin: transient vertex pool full, shaped draws fall back to the unshaped mesh\n");
+                }
+                bgfx::setVertexBuffer(0, entry->vertices);
+                bgfx::setIndexBuffer(entry->indexes);
             }
             else
             {
-                std::memcpy(bound.data, mesh.vertices.data(), mesh.vertices.size());
-            }
+                bgfx::TransientVertexBuffer bound;
+                bgfx::allocTransientVertexBuffer(&bound, mesh.vertexCount, SkinLayout());
 
-            BakeBlendShapes(blendPart, blendShapeIds, blendWeights, blendCount, bound.data, mesh.vertexCount);
-            bgfx::setVertexBuffer(0, &bound);
-            bgfx::setIndexBuffer(entry->indexes);
+                // The cached upload holds the mesh without shapes (a cache entry outlives the frame's weights): this draw's own offsets
+                // are baked into the pool's copy of it, in place, so a shaped draw copies its vertexes once rather than three times (out
+                // of the entry, into a baked copy, and into the pool)
+                if (parsedCopy)
+                {
+                    std::memcpy(bound.data, entry->skinVertices.data(), entry->skinVertices.size());
+                }
+                else
+                {
+                    std::memcpy(bound.data, mesh.vertices.data(), mesh.vertices.size());
+                }
+
+                BakeBlendShapes(blendPart, blendShapeIds, blendWeights, blendCount, bound.data, mesh.vertexCount);
+                bgfx::setVertexBuffer(0, &bound);
+                bgfx::setIndexBuffer(entry->indexes);
+            }
         }
     }
     else

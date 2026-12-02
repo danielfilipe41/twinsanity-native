@@ -1078,7 +1078,7 @@ bool Platform::DiscPatch::Load(const char* patch, const char* image)
     g_ImageFile = std::fopen(image, "rb");
     if (g_ImageFile == nullptr)
     {
-        std::fprintf(stderr, "discpatch: %s does not open: no patch\n", image);
+        std::fprintf(stderr, "discpatch: %s does not open: no image\n", image);
         Forget();
         return false;
     }

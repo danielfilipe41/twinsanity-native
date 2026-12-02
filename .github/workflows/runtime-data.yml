@@ -12,7 +12,6 @@ on:
       disc:
         description: "Path to the disc folder or image on the runner"
         required: false
-        default: disc
 
 jobs:
   parity:
