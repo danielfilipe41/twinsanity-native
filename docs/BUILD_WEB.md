@@ -41,19 +41,16 @@ What a link needs:
    Without them the library has no `webgpu` renderer and a build that asks for one fails at init. The page's workflow
    (`.github/workflows/pages.yml`) passes both defines.
 
-2. `WEBGPU=1` for a build that can run it: bgfx waits on the browser through `wgpuInstanceWaitAny` -- at start-up for the
-   adapter and the device, and once a frame for the GPU timer's readback -- and the WebGPU port only offers that to a
-   module that can suspend, so that link adds `-sASYNCIFY`. It cannot be `-sJSPI`: JSPI may only suspend inside a promising
-   call, and the page's frames arrive through `emscripten_set_main_loop`'s callback, which is not one, so a JSPI build
-   stops dead on the second frame. Asyncify rewrites the module (about half again the size, and slower) but can suspend
-   anywhere, which is what bgfx's Emscripten paths are written for (`emscripten_has_asyncify`). That cost is the price of
-   the WebGPU renderer, and the page pays it: `WEBGPU=1` is how the published page is built, with WebGL in the same module
-   (`?renderer=webgl`) so a comparison pays the same Asyncify price on both sides. A build without the flag still runs
-   WebGL.
+2. `WEBGPU=1` for a build that can run it: bgfx waits on the browser through `wgpuInstanceWaitAny` only to get an adapter and
+   a device, which a module that cannot suspend may not do. So there is no Asyncify: the page (`web/shell.html`) requests
+   the adapter and the device itself, with the features and limits bgfx would ask for, and the game hands that device to
+   bgfx as an external one (`bgfx_context.cpp`, through `Module.preinitializedWebGPUDevice`). The GPU timer's readback then
+   takes bgfx's asynchronous path. A browser with no WebGPU leaves the renderer out and the game starts on WebGL
+   (`?renderer=webgl` names it). `WEBGPU=1` is how the published page is built. A build without the flag still runs WebGL.
 
    ```sh
    DATA=runtime WEBGPU=1 PLATFORM=web python3 configure.py && ninja game
-   # play at http://localhost:8765/game.html?stats&renderer=webgpu
+   # play at http://localhost:8080/game.html?stats&renderer=webgpu
    ```
 3. The retail data as wasm. `DATA=runtime` needs the image's symbols to sit at their retail offsets inside one block, which
    is what `build/host/runtime/retail_data_symbols.s` does with `.set name, __retail_image + offset`: GNU as accepts that,
@@ -82,7 +79,7 @@ just this build and one image:
 ```sh
 DATA=runtime PLATFORM=web python3 configure.py && ninja game
 python3 tools/web_host.py --iso ~/Documents/game.iso
-# play at http://localhost:8765/game.html
+# play at http://localhost:8080/game.html
 ```
 
 `tools/web_host.py` serves the build and answers Range requests for the image wherever it lives, with the content types

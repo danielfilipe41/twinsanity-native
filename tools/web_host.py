@@ -8,7 +8,7 @@ anywhere on disk (the player's documents folder, say) and exposes it as disc.iso
 
     python tools/web_host.py                                  # build/web, with disc.iso/disc.bin beside the page
     python tools/web_host.py --iso ~/Documents/game.iso       # that image, at any path
-    python tools/web_host.py --root build/web --port 8765 --bind 0.0.0.0
+    python tools/web_host.py --root build/web --port 8080 --bind 0.0.0.0
     python tools/web_host.py --precompress                    # also write game.js.br/.gz etc. beside the page
 
 Any static host does as well, as long as it answers Range requests and sends game.wasm as application/wasm: nginx and
@@ -267,7 +267,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(DEFAULT_ROOT), help=f"the web build to serve (default {DEFAULT_ROOT})")
     parser.add_argument("--iso", default=None, help="the disc image to play, exposed as disc.iso (default: disc.iso/disc.bin beside the page)")
-    parser.add_argument("--port", type=int, default=8765, help="port to listen on (default 8765)")
+    parser.add_argument("--port", type=int, default=8080, help="port to listen on (default 8080)")
     parser.add_argument("--bind", default="127.0.0.1", help="address to bind, 0.0.0.0 to let others play (default 127.0.0.1)")
     parser.add_argument("--precompress", action="store_true", help="write name.br and name.gz beside the .html/.js/.wasm/.css/.json files under --root, skipping the ones already up to date, and serve them to clients that take them")
     args = parser.parse_args()

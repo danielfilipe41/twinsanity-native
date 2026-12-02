@@ -918,10 +918,74 @@
         if (renderer) {
           args.push('--renderer', renderer[1]);
         }
-        report('starting the game with ' + args.join(' '));
-        // Added, not set: the touch controls' class is already there on a device that wants them
-        document.body.classList.add('playing');
-        Module.callMain(args);
+        // The WebGPU build has no Asyncify (configure.py), so bgfx cannot wait for the adapter and the device itself: the page
+        // makes the device here, with the features and limits bgfx's own request would ask for, and the game hands it to bgfx
+        // (bgfx_context.cpp). A name other than webgpu skips this: the game starts on WebGL
+        var wantGpu = !renderer || /^webgpu$/i.test(renderer[1]);
+        return (wantGpu ? makeWebGpuDevice() : Promise.resolve()).then(function () {
+          report('starting the game with ' + args.join(' '));
+          // Added, not set: the touch controls' class is already there on a device that wants them
+          document.body.classList.add('playing');
+          Module.callMain(args);
+        });
+      });
+    }
+
+    // The device bgfx's WebGPU renderer requests for itself (renderer_webgpu.cpp, the !externalDevice path): the adapter's
+    // high-performance pick, every feature of bgfx's list the adapter has, and the adapter's own limits. Left unset when the
+    // browser has no WebGPU or no adapter, and the game then starts on WebGL
+    var BgfxGpuFeatures = ['timestamp-query', 'depth-clip-control', 'indirect-first-instance', 'unorm16-texture-formats',
+      'bgra8unorm-storage', 'texture-component-swizzle', 'texture-formats-tier1', 'texture-formats-tier2',
+      'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'texture-compression-etc2', 'texture-compression-astc',
+      'texture-compression-astc-sliced-3d', 'rg11b10ufloat-renderable', 'depth32float-stencil8', 'shader-f16'];
+    // The limits bgfx's request copies from the adapter: the WGPULimits struct's fields, by their WebGPU names. Only these
+    // are asked for: an adapter's limits object can carry names a browser's requestDevice refuses (a deprecated limit, a
+    // vendor's own), and one refused name rejects the whole request
+    var BgfxGpuLimits = ['maxTextureDimension1D', 'maxTextureDimension2D', 'maxTextureDimension3D', 'maxTextureArrayLayers',
+      'maxBindGroups', 'maxBindGroupsPlusVertexBuffers', 'maxBindingsPerBindGroup',
+      'maxDynamicUniformBuffersPerPipelineLayout', 'maxDynamicStorageBuffersPerPipelineLayout',
+      'maxSampledTexturesPerShaderStage', 'maxSamplersPerShaderStage', 'maxStorageBuffersPerShaderStage',
+      'maxStorageTexturesPerShaderStage', 'maxUniformBuffersPerShaderStage', 'maxUniformBufferBindingSize',
+      'maxStorageBufferBindingSize', 'minUniformBufferOffsetAlignment', 'minStorageBufferOffsetAlignment',
+      'maxVertexBuffers', 'maxBufferSize', 'maxVertexAttributes', 'maxVertexBufferArrayStride',
+      'maxInterStageShaderVariables', 'maxColorAttachments', 'maxColorAttachmentBytesPerSample',
+      'maxComputeWorkgroupStorageSize', 'maxComputeInvocationsPerWorkgroup', 'maxComputeWorkgroupSizeX',
+      'maxComputeWorkgroupSizeY', 'maxComputeWorkgroupSizeZ', 'maxComputeWorkgroupsPerDimension'];
+
+    function makeWebGpuDevice() {
+      if (!navigator.gpu) {
+        report('WebGPU device not made: this browser has no navigator.gpu');
+        return Promise.resolve();
+      }
+      return navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(function (adapter) {
+        if (!adapter) {
+          report('WebGPU device not made: the browser offered no adapter');
+          return null;
+        }
+        var requiredFeatures = BgfxGpuFeatures.filter(function (f) { return adapter.features.has(f); });
+        var requiredLimits = {};
+        BgfxGpuLimits.forEach(function (name) {
+          if (typeof adapter.limits[name] === 'number') {
+            requiredLimits[name] = adapter.limits[name];
+          }
+        });
+        // Each step down asks for less: the adapter's limits, then its default limits, then nothing but a device. A
+        // refusal is logged with what was asked, so a browser that turns one down says which
+        return adapter.requestDevice({ requiredFeatures: requiredFeatures, requiredLimits: requiredLimits }).catch(function (e) {
+          report('WebGPU: device with the adapter\'s limits refused (' + e + '), asking with default limits');
+          return adapter.requestDevice({ requiredFeatures: requiredFeatures });
+        }).catch(function (e) {
+          report('WebGPU: device with features ' + requiredFeatures.join(',') + ' refused (' + e + '), asking for a plain one');
+          return adapter.requestDevice();
+        });
+      }).then(function (device) {
+        if (device) {
+          device.lost.then(function (info) { report('WebGPU device lost: ' + info.reason + ' ' + info.message); });
+          device.addEventListener('uncapturederror', function (e) { report('WebGPU error: ' + e.error.message); });
+          Module['preinitializedWebGPUDevice'] = device;
+        }
+      }).catch(function (e) {
+        report('WebGPU device not made: ' + e);
       });
     }
 

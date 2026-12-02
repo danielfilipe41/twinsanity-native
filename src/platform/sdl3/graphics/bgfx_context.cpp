@@ -12,6 +12,18 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+
+// emdawnwebgpu's import of the page's device (webgpu.h declares it with a WGPUDevice, an opaque pointer; this file does not see the
+// port's headers)
+extern "C" void* emscripten_webgpu_get_device(void);
+#endif
+
+#if defined(__EMSCRIPTEN__)
+EM_JS(int, WebGpuDeviceMade, (), { return Module['preinitializedWebGPUDevice'] ? 1 : 0; });
+#endif
+
 namespace
 {
 // Backbuffer clear in its own view 28: not 0, which sky.cpp's sky pass (the PS2 Sky bucket, drawn before the opaque
@@ -363,6 +375,21 @@ bool BgfxInit(SDL_Window* window, int width, int height, bool vsync)
     for (u32 attempt = 0; attempt < chainCount && !started; attempt++)
     {
         init.type = chain[attempt];
+        init.platformData.context = nullptr;
+#if defined(__EMSCRIPTEN__)
+        if (init.type == bgfx::RendererType::WebGPU)
+        {
+            // No Asyncify in this build, so bgfx cannot wait for an adapter and a device: the page makes the device
+            // (web/shell.html) and bgfx takes it as an external one, which it uses without a blocking wait. A page that
+            // made none (no WebGPU in the browser) leaves this renderer out, and the chain goes on to WebGL
+            if (!WebGpuDeviceMade())
+            {
+                std::fprintf(stderr, "bgfx: the page made no WebGPU device\n");
+                continue;
+            }
+            init.platformData.context = emscripten_webgpu_get_device();
+        }
+#endif
         init.fallback = false;
         started = bgfx::init(init);
         if (!started)

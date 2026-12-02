@@ -82,11 +82,12 @@ RUNTIME_DATA_FLAGS = ["-DTWINSANITY_RUNTIME_DATA", f"-I{(HERE / 'tools').as_posi
                       f"-I{(HERE / 'build' / 'host' / 'runtime').as_posix()}"] if RUNTIME_DATA else []
 # PROFILE=1 (PLATFORM=web): the link keeps the wasm's function names for a profiler (see the docstring)
 PROFILE = os.environ.get("PROFILE") == "1"
-# WEBGPU=1 (PLATFORM=web): the page can run bgfx's WebGPU renderer as well as WebGL. That renderer waits on the browser
-# through wgpuInstanceWaitAny, which the WebGPU port only offers to a module that can suspend, so this build links with
-# Asyncify (see the link flags below; JSPI cannot suspend from the main loop's callback). Asyncify costs size and speed, so
-# it is off by default: the published page is one WebGL build that plays everywhere, and a comparison build is made locally
-# with WEBGPU=1 and opened as ?renderer=webgpu (or ?renderer=webgl, for the same module's other renderer)
+# WEBGPU=1 (PLATFORM=web): the page can run bgfx's WebGPU renderer as well as WebGL. The module never suspends: bgfx waits
+# on the browser (wgpuInstanceWaitAny) only to get an adapter and a device, so the page (web/shell.html) makes the device
+# itself and the game hands it to bgfx as an external one (bgfx_context.cpp), and the GPU timer's readback takes bgfx's
+# asynchronous path. That is why there is no Asyncify in this build. The published page is still one WebGL build that plays
+# everywhere; a comparison build is made locally with WEBGPU=1 and opened as ?renderer=webgpu (or ?renderer=webgl, for the
+# same module's other renderer)
 WEBGPU = os.environ.get("WEBGPU") == "1"
 
 # Host builds (PLATFORM=null/sdl3): 32-bit x86 keeps the retail 32-bit-pointer layouts, so CHECK_SIZE/OFFSET hold.
@@ -469,17 +470,6 @@ def main_web():
                                           '-sINVOKE_RUN=0', '-sFORCE_FILESYSTEM=1', '-lidbfs.js',
                                           '-sEXPORTED_RUNTIME_METHODS=callMain,FS,IDBFS,HEAPU8', '--shell-file', 'web/shell.html'] +
                                 (['--profiling-funcs'] if PROFILE else []) +
-                                # WEBGPU=1 (see the top): bgfx waits on the browser with wgpuInstanceWaitAny -- at start-up for the
-                                # adapter and the device, and once a frame for the GPU timer's readback -- and the WebGPU port only
-                                # offers that to a module that can suspend. It has to be Asyncify rather than JSPI: JSPI can only
-                                # suspend inside a promising call, and the page's frames come from emscripten_set_main_loop's
-                                # callback, which is not one, so a JSPI build stops dead at the second frame. Asyncify rewrites
-                                # the module (bigger, and slower) and can suspend anywhere, which is the shape bgfx's own
-                                # Emscripten paths expect (emscripten_has_asyncify). It stays whole-module: -sASYNCIFY_ADVISE says about 1100 functions
-                                # can unwind, because the paths from main to the renderer's waits go through virtual calls and
-                                # the retail code's function pointers, so ASYNCIFY_IGNORE_INDIRECT with an ADD list could not be
-                                # proved complete and a miss is an "unreachable" at start-up
-                                (['-sASYNCIFY', '-sASYNCIFY_STACK_SIZE=65536'] if WEBGPU else []) +
                                 web_bgfx_flags())}",
         "",
         "rule cxx",
