@@ -316,6 +316,12 @@ void DrawSceneFog()
     {
         return;
     }
+    // The overdraw map's depth is the map's own draws', and its grey is a count: the mist laid over it by that depth tints the
+    // distance the haze colour (the beach's orange), which reads as layers that are not there
+    if (Platform::Graphics::HostOverdraw())
+    {
+        return;
+    }
     MakeFogPalette(g_ColourFilterPalette);
 
     bgfx::TextureHandle depth = Platform::Graphics::HostSceneDepth();

@@ -66,24 +66,65 @@ struct VideoPacket
 // (asm/data/data.data.s D_002E8198): video 0xE0, PCM the 4 bytes
 // FF A0 00 channel (MatchSubStream: the channel ORed into the last byte, one
 // stream per language), DATA the 4 bytes FF 00 00 00.
+//
+// Two ways in: a whole stream already in memory (the constructor with data),
+// or a stream that arrives in pieces (the default constructor, then Push as
+// bytes come and Finish after the last). Streaming, a pack whose bytes are
+// not all there yet is not taken apart: Next returns false with NeedsMore()
+// set, hands nothing on, and reads that pack again from its start once more
+// bytes are pushed. Every check against the stream's end that fails while
+// bytes may still come is such a stop, so a pack that does go through saw
+// exactly the bytes the whole stream would have shown it, and the packets
+// come out the same, in the same order, as from the whole stream.
 class Demux
 {
 public:
     Demux(const u8* data, u32 size);
+    Demux();
+    // Streaming: appends the stream's next bytes (copied; the bytes already
+    // taken apart are let go of as it goes)
+    void Push(const u8* data, u32 length);
+    // Streaming: no more bytes will come, so the end of what was pushed is
+    // the stream's end
+    void Finish();
     // Which PCM sub-stream's packets reach audio() (the game's audioChannel:
     // 0 when one language, the language otherwise). Defaults to 0.
     void SelectAudioChannel(u32 channel);
-    // Demultiplexes the next pack's packets. Returns false at the end or
-    // on a malformed stream.
+    // Demultiplexes the next pack's packets. Returns false at the end, on a
+    // malformed stream, or (streaming) when the pack's bytes have not all
+    // arrived yet, which NeedsMore() tells apart.
     bool Next(const ::std::function<void(const VideoPacket&)>& video,
               const ::std::function<void(const u8*, u32)>& audio);
-    bool Ended() const { return m_position >= m_size; }
+    bool NeedsMore() const { return m_needsMore; }
+    bool Ended() const { return m_complete && m_position >= m_size; }
 
 private:
+    // A packet found in a pack that is not finished yet, handed on once it is
+    struct Held
+    {
+        bool video;
+        u32 offset;
+        u32 length;
+        s64 pts;
+        s64 dts;
+    };
+    // Gives up on the pack at packStart for want of bytes, when more may
+    // come: back to its start, nothing handed on. False when the stream is
+    // whole (the end really is the end).
+    bool Starve(u32 packStart);
+    void Emit(bool video, u32 offset, u32 length, s64 pts, s64 dts,
+              const ::std::function<void(const VideoPacket&)>& videoOut,
+              const ::std::function<void(const u8*, u32)>& audioOut);
+    void Release(const ::std::function<void(const VideoPacket&)>& videoOut,
+                 const ::std::function<void(const u8*, u32)>& audioOut);
     const u8* m_data;
     u32 m_size;
     u32 m_position;
     u32 m_audioChannel = 0;
+    bool m_complete = true;
+    bool m_needsMore = false;
+    ::std::vector<u8> m_buffer;
+    ::std::vector<Held> m_held;
 };
 
 // The video decoder: fed ES bytes, emits YUV frames in display order.
@@ -93,6 +134,10 @@ public:
     Decoder();
     // Feeds ES bytes (appended to the pending stream)
     void Feed(const u8* data, u32 length);
+    // How many pictures are fed whole and wait to be decoded (scans what was
+    // fed since the last look): how far ahead of the picture shown the
+    // stream has been read
+    u32 PendingPictures();
     // Decodes the next display-order frame. Returns 1 with frame filled,
     // 0 when more bytes are needed, -1 at the sequence end or on error.
     s32 NextFrame(YuvFrame* frame);
@@ -145,7 +190,9 @@ private:
     ::std::vector<s16> m_prediction;
     bool m_havePast = false;
     bool m_haveFuture = false;
-    // Sequence state (6.2.2): coded size, macroblock grid, quantiser matrices
+    // Sequence state (6.2.2): the header's own size, coded size, macroblock grid, quantiser matrices
+    u32 m_sequenceWidth = 0;
+    u32 m_sequenceHeight = 0;
     u32 m_codedWidth = 0;
     u32 m_codedHeight = 0;
     u32 m_mbWidth = 0;
@@ -170,8 +217,16 @@ private:
 
     // Sequence/GOP/picture/slice/macroblock flow (mpegheaders.cpp and
     // mpegdecode.cpp over linear planes)
+    // What a sequence header met while scanning does: repeats the one in force, changes it, or cannot be read
+    enum class SequenceCheck
+    {
+        Repeat,
+        Changes,
+        Unreadable,
+    };
     void ScanStream();
     void FlushBuilding();
+    SequenceCheck CheckSequence(BitReader* reader);
     bool ParseSequence(BitReader* reader);
     bool ParseExtension(BitReader* reader);
     bool ParsePictureHeader(BitReader* reader, PictureInfo* info);

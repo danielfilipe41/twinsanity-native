@@ -46,6 +46,10 @@ enum class HostShader
     SmaaEdgeFragment,
     SmaaWeightsFragment,
     SmaaBlendFragment,
+    // The movie picture's YUV-to-RGB pass: the decoder's three planes to the RGBA8 picture the movie's draw samples
+    // (movie/movie.cpp, fs_movieyuv.sc)
+    MovieYuvVertex,
+    MovieYuvFragment,
     Count,
 };
 

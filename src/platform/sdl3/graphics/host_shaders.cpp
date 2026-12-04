@@ -24,6 +24,7 @@
 #include "shaders/fs_smaa_weights_gles.bin.h"
 #include "shaders/fs_smaa_blend_gles.bin.h"
 #include "shaders/fs_stq_gles.bin.h"
+#include "shaders/fs_movieyuv_gles.bin.h"
 #include "shaders/vs_draw2d_gles.bin.h"
 #include "shaders/vs_draw3d_gles.bin.h"
 #include "shaders/vs_draw3dskin_gles.bin.h"
@@ -35,6 +36,7 @@
 #include "shaders/vs_screenfx_gles.bin.h"
 #include "shaders/vs_shadowresolve_gles.bin.h"
 #include "shaders/vs_stq_gles.bin.h"
+#include "shaders/vs_movieyuv_gles.bin.h"
 #else
 #include "shaders/fs_draw2d.bin.h"
 #include "shaders/fs_draw3d.bin.h"
@@ -53,6 +55,7 @@
 #include "shaders/fs_smaa_weights.bin.h"
 #include "shaders/fs_smaa_blend.bin.h"
 #include "shaders/fs_stq.bin.h"
+#include "shaders/fs_movieyuv.bin.h"
 #include "shaders/vs_draw2d.bin.h"
 #include "shaders/vs_draw3d.bin.h"
 #include "shaders/vs_draw3dskin.bin.h"
@@ -64,6 +67,7 @@
 #include "shaders/vs_screenfx.bin.h"
 #include "shaders/vs_shadowresolve.bin.h"
 #include "shaders/vs_stq.bin.h"
+#include "shaders/vs_movieyuv.bin.h"
 #endif
 #if defined(__EMSCRIPTEN__)
 #include "shaders/fs_draw2d_wgsl.bin.h"
@@ -83,6 +87,7 @@
 #include "shaders/fs_smaa_weights_wgsl.bin.h"
 #include "shaders/fs_smaa_blend_wgsl.bin.h"
 #include "shaders/fs_stq_wgsl.bin.h"
+#include "shaders/fs_movieyuv_wgsl.bin.h"
 #include "shaders/vs_draw2d_wgsl.bin.h"
 #include "shaders/vs_draw3d_wgsl.bin.h"
 #include "shaders/vs_draw3dskin_wgsl.bin.h"
@@ -94,6 +99,7 @@
 #include "shaders/vs_screenfx_wgsl.bin.h"
 #include "shaders/vs_shadowresolve_wgsl.bin.h"
 #include "shaders/vs_stq_wgsl.bin.h"
+#include "shaders/vs_movieyuv_wgsl.bin.h"
 #endif
 #include "shaders/fs_draw2d_spv.bin.h"
 #include "shaders/fs_draw3d_spv.bin.h"
@@ -112,6 +118,7 @@
 #include "shaders/fs_smaa_weights_spv.bin.h"
 #include "shaders/fs_smaa_blend_spv.bin.h"
 #include "shaders/fs_stq_spv.bin.h"
+#include "shaders/fs_movieyuv_spv.bin.h"
 #include "shaders/vs_draw2d_spv.bin.h"
 #include "shaders/vs_draw3d_spv.bin.h"
 #include "shaders/vs_draw3dskin_spv.bin.h"
@@ -123,6 +130,7 @@
 #include "shaders/vs_screenfx_spv.bin.h"
 #include "shaders/vs_shadowresolve_spv.bin.h"
 #include "shaders/vs_stq_spv.bin.h"
+#include "shaders/vs_movieyuv_spv.bin.h"
 
 // Direct3D 11 and 12 take DXBC, which only a shaderc built for Windows can make (tools/build_shaders.py
 // --platform windows --d3d). configure.py defines TWINSANITY_HAVE_DXBC only when the generated headers are there, so a
@@ -238,6 +246,10 @@ constexpr HostShaderBlobs ShaderBlobs[] = {
     {HOST_SHADER_GL_BLOB(fs_smaa_edge), fs_smaa_edge_spv, sizeof(fs_smaa_edge_spv) HOST_SHADER_WEBGPU_BLOB(fs_smaa_edge) HOST_SHADER_D3D_BLOB(fs_smaa_edge)},
     {HOST_SHADER_GL_BLOB(fs_smaa_weights), fs_smaa_weights_spv, sizeof(fs_smaa_weights_spv) HOST_SHADER_WEBGPU_BLOB(fs_smaa_weights) HOST_SHADER_D3D_BLOB(fs_smaa_weights)},
     {HOST_SHADER_GL_BLOB(fs_smaa_blend), fs_smaa_blend_spv, sizeof(fs_smaa_blend_spv) HOST_SHADER_WEBGPU_BLOB(fs_smaa_blend) HOST_SHADER_D3D_BLOB(fs_smaa_blend)},
+    // The movie picture's YUV-to-RGB pass (movie/movie.cpp). No DXBC column, like the plain fragment shaders above: Direct3D
+    // gets an invalid handle and the movie converts its pictures on the CPU there
+    {HOST_SHADER_GL_BLOB(vs_movieyuv), vs_movieyuv_spv, sizeof(vs_movieyuv_spv) HOST_SHADER_WEBGPU_BLOB(vs_movieyuv)},
+    {HOST_SHADER_GL_BLOB(fs_movieyuv), fs_movieyuv_spv, sizeof(fs_movieyuv_spv) HOST_SHADER_WEBGPU_BLOB(fs_movieyuv)},
 };
 static_assert(sizeof(ShaderBlobs) / sizeof(ShaderBlobs[0]) == static_cast<std::size_t>(Platform::Graphics::HostShader::Count),
               "every host shader has a blob row");

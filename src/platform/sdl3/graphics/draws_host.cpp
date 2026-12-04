@@ -48,6 +48,7 @@ bgfx::ProgramHandle g_skinProgram = BGFX_INVALID_HANDLE;
 bgfx::ProgramHandle g_rigidOverdrawProgram = BGFX_INVALID_HANDLE;
 bgfx::ProgramHandle g_skinOverdrawProgram = BGFX_INVALID_HANDLE;
 bool g_overdraw = false;
+bool g_overdrawAll = false;
 // The two flat-shaded programs: the same vertex and fragment code over the flat-qualified varyings, which a shader with the
 // GS's IIP bit cleared draws with (HostMaterialState::flat). A flat draw submits these in place of the interpolated ones and
 // is otherwise identical, uniforms and all
@@ -102,6 +103,13 @@ struct DrawCacheEntry
     bool skinned;
     bgfx::VertexBufferHandle vertices;
     bgfx::IndexBufferHandle indexes;
+    // A rigid entry packed into a shared page (RigidPage below) has no buffers of its own: vertices and indexes stay invalid and
+    // its draws bind the page's buffers and its own index run. RigidPageNone: the entry holds its own buffers, as every skin does
+    u16 page;
+    u32 pageVertexStart;
+    u32 pageVertexCount;
+    u32 pageIndexStart;
+    u32 pageIndexCount;
     u32 indexCount;
     u32 checksum;
     bool used;
@@ -425,6 +433,326 @@ void UploadJoints(const Matrix4x4* joints, u32 jointCount)
     bgfx::setUniform(g_joints, g_jointVectors, static_cast<uint16_t>(g_jointCacheFilled * 3));
 }
 
+// The packed rigid meshes. Every cached rigid packet used to hold a vertex and an index buffer of its own, so consecutive submits
+// always bound different ones -- and bgfx's WebGPU backend keys its pipeline lookup on the vertex stream's handle and start, so it
+// re-hashed the pipeline and set the index buffer again for nearly every rigid submit, a large share of a web frame's CPU. The
+// rigid packets go into a few shared pages instead: one dynamic vertex buffer and one dynamic index buffer each, holding many
+// packets, with each packet's indexes already offset by where its vertexes start in the page. Every draw of a page binds the same
+// two buffers from vertex 0 and differs only in its index run, so consecutive draws of a page share the pipeline lookup and the
+// index binding (the sort puts a page's draws next to each other, SortRigidQueue). The skins keep their own buffers: their shaped
+// draws swap the vertex buffer per draw anyway.
+//
+// 32-bit indexes: a page then holds far more than a 16-bit index reaches (65536 vertexes, under 2 MB of this layout), so a level
+// is one or two pages rather than many, and every page change is the pipeline lookup and index binding again. The cost is the
+// index bytes doubling, which are a small part of a mesh next to its 28-byte vertexes; it also keeps every index run's upload
+// 4-byte aligned, which WebGPU's writeBuffer needs (a 16-bit run at an odd index would not be).
+//
+// A page's space is handed out first fit from sorted, coalesced free runs, and a retired packet's runs go back to it two frames
+// later, the same wait the own-buffer uploads get (HostCollectRetiredDrawBuffers): a run reused sooner could be rewritten under a
+// draw the frame already queued. A packet bigger than a page, or one that finds no room when no page can be made, keeps its own
+// buffers as before
+//
+// A page is 256K vertexes (7 MB) and 640K indexes (2.5 MB): the 3D main menu's rigid packets are ~680 of them, ~93K vertexes and
+// ~188K indexes (about two indexes a vertex), so a scene like it is a single page with room to stream more in
+constexpr u16 RigidPageNone = 0xFFFF;
+constexpr u32 RigidPageVertices = 256 * 1024;
+constexpr u32 RigidPageIndexes = 640 * 1024;
+
+struct PageRun
+{
+    u32 start;
+    u32 count;
+};
+
+// A page's free space in one unit (vertexes or indexes): runs sorted by start, never touching (Give merges neighbours)
+struct PageFreeRuns
+{
+    std::vector<PageRun> runs;
+
+    void Reset(u32 total)
+    {
+        runs.clear();
+        runs.push_back({0, total});
+    }
+
+    bool Take(u32 count, u32* start)
+    {
+        for (size_t index = 0; index < runs.size(); index++)
+        {
+            PageRun& run = runs[index];
+            if (run.count < count)
+            {
+                continue;
+            }
+
+            *start = run.start;
+            run.start += count;
+            run.count -= count;
+            if (run.count == 0)
+            {
+                runs.erase(runs.begin() + static_cast<std::ptrdiff_t>(index));
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    void Give(u32 start, u32 count)
+    {
+        auto next = std::lower_bound(runs.begin(), runs.end(), start,
+                                     [](const PageRun& run, u32 at) { return run.start < at; });
+        if (next != runs.begin())
+        {
+            auto previous = next - 1;
+            if (previous->start + previous->count == start)
+            {
+                previous->count += count;
+                if (next != runs.end() && previous->start + previous->count == next->start)
+                {
+                    previous->count += next->count;
+                    runs.erase(next);
+                }
+                return;
+            }
+        }
+
+        if (next != runs.end() && start + count == next->start)
+        {
+            next->start = start;
+            next->count += count;
+            return;
+        }
+
+        runs.insert(next, {start, count});
+    }
+};
+
+struct RigidPage
+{
+    // Both invalid: a free slot, which the next page made takes
+    bgfx::DynamicVertexBufferHandle vertices;
+    bgfx::DynamicIndexBufferHandle indexes;
+    PageFreeRuns freeVertices;
+    PageFreeRuns freeIndexes;
+    // The packets held, retired ones included until their runs come back
+    u32 live;
+};
+std::vector<RigidPage> g_rigidPages;
+
+// A retired packet's runs, waiting out the frames that could still draw them (as RetiredDrawBuffers)
+struct RetiredPageRuns
+{
+    u16 page;
+    u32 vertexStart;
+    u32 vertexCount;
+    u32 indexStart;
+    u32 indexCount;
+    u32 frame;
+};
+std::vector<RetiredPageRuns> g_retiredPageRuns;
+std::vector<u32> g_pageIndexStage;
+
+void ClearEntryPage(DrawCacheEntry* entry)
+{
+    entry->page = RigidPageNone;
+    entry->pageVertexStart = 0;
+    entry->pageVertexCount = 0;
+    entry->pageIndexStart = 0;
+    entry->pageIndexCount = 0;
+}
+
+// A new page in a free slot (or a new slot); RigidPageNone when bgfx made no buffers
+u16 MakeRigidPage()
+{
+    size_t slot = 0;
+    while (slot < g_rigidPages.size() && bgfx::isValid(g_rigidPages[slot].vertices))
+    {
+        slot++;
+    }
+
+    if (slot >= RigidPageNone)
+    {
+        return RigidPageNone;
+    }
+
+    const bgfx::DynamicVertexBufferHandle vertices = bgfx::createDynamicVertexBuffer(RigidPageVertices, RigidLayout());
+    const bgfx::DynamicIndexBufferHandle indexes = bgfx::createDynamicIndexBuffer(RigidPageIndexes, BGFX_BUFFER_INDEX32);
+    if (!bgfx::isValid(vertices) || !bgfx::isValid(indexes))
+    {
+        if (bgfx::isValid(vertices))
+        {
+            bgfx::destroy(vertices);
+        }
+        if (bgfx::isValid(indexes))
+        {
+            bgfx::destroy(indexes);
+        }
+        return RigidPageNone;
+    }
+
+    if (slot == g_rigidPages.size())
+    {
+        g_rigidPages.emplace_back();
+    }
+
+    RigidPage& page = g_rigidPages[slot];
+    page.vertices = vertices;
+    page.indexes = indexes;
+    page.freeVertices.Reset(RigidPageVertices);
+    page.freeIndexes.Reset(RigidPageIndexes);
+    page.live = 0;
+
+    u32 pages = 0;
+    for (const RigidPage& made : g_rigidPages)
+    {
+        pages += bgfx::isValid(made.vertices) ? 1 : 0;
+    }
+    std::fprintf(stderr, "draws: rigid page %u made (%u vertexes, %u indexes, %.1f MB; %u pages)\n",
+                 static_cast<u32>(slot), RigidPageVertices, RigidPageIndexes,
+                 (RigidPageVertices * RigidLayout().getStride() + RigidPageIndexes * 4u) / (1024.0 * 1024.0), pages);
+    return static_cast<u16>(slot);
+}
+
+// A parsed rigid mesh into a page: false leaves the entry without a page, for its own buffers
+bool PackRigidMesh(DrawCacheEntry* entry, const Ps2RigidMesh& mesh)
+{
+    const u32 stride = RigidLayout().getStride();
+    const u32 vertexCount = static_cast<u32>(mesh.vertices.size() / stride);
+    const u32 indexCount = static_cast<u32>(mesh.indexes.size());
+    if (vertexCount == 0 || indexCount == 0 || vertexCount > RigidPageVertices || indexCount > RigidPageIndexes)
+    {
+        return false;
+    }
+
+    // A backend without 32-bit indexes (GLES 2 without OES_element_index_uint) keeps every packet in its own 16-bit buffers
+    static const bool index32 = (bgfx::getCaps()->supported & BGFX_CAPS_INDEX32) != 0;
+    if (!index32)
+    {
+        return false;
+    }
+
+    // An index past the mesh's own vertexes would read a neighbour's in a page where its own buffer read nothing: such a mesh
+    // keeps its own buffers, so a malformed packet draws exactly as it did
+    g_pageIndexStage.resize(indexCount);
+    for (u32 index = 0; index < indexCount; index++)
+    {
+        if (mesh.indexes[index] >= vertexCount)
+        {
+            return false;
+        }
+    }
+
+    u16 chosen = RigidPageNone;
+    u32 vertexStart = 0;
+    u32 indexStart = 0;
+    for (size_t slot = 0; slot < g_rigidPages.size() && chosen == RigidPageNone; slot++)
+    {
+        RigidPage& page = g_rigidPages[slot];
+        if (!bgfx::isValid(page.vertices) || !page.freeVertices.Take(vertexCount, &vertexStart))
+        {
+            continue;
+        }
+
+        if (!page.freeIndexes.Take(indexCount, &indexStart))
+        {
+            page.freeVertices.Give(vertexStart, vertexCount);
+            continue;
+        }
+
+        chosen = static_cast<u16>(slot);
+    }
+
+    if (chosen == RigidPageNone)
+    {
+        chosen = MakeRigidPage();
+        if (chosen == RigidPageNone)
+        {
+            return false;
+        }
+
+        // A fresh page holds any mesh that passed the size check above
+        RigidPage& page = g_rigidPages[chosen];
+        page.freeVertices.Take(vertexCount, &vertexStart);
+        page.freeIndexes.Take(indexCount, &indexStart);
+    }
+
+    for (u32 index = 0; index < indexCount; index++)
+    {
+        g_pageIndexStage[index] = vertexStart + mesh.indexes[index];
+    }
+
+    RigidPage& page = g_rigidPages[chosen];
+    bgfx::update(page.vertices, vertexStart, bgfx::copy(mesh.vertices.data(), vertexCount * stride));
+    bgfx::update(page.indexes, indexStart, bgfx::copy(g_pageIndexStage.data(), indexCount * sizeof(u32)));
+    page.live++;
+    entry->page = chosen;
+    entry->pageVertexStart = vertexStart;
+    entry->pageVertexCount = vertexCount;
+    entry->pageIndexStart = indexStart;
+    entry->pageIndexCount = indexCount;
+    return true;
+}
+
+// A retired packet's runs back to its page, and the page let go once nothing is left in it -- unless it is the only empty page,
+// which is kept for the next level's packets rather than made again
+void FreePageRuns(const RetiredPageRuns& retired)
+{
+    if (retired.page >= g_rigidPages.size())
+    {
+        return;
+    }
+
+    RigidPage& page = g_rigidPages[retired.page];
+    if (!bgfx::isValid(page.vertices))
+    {
+        return;
+    }
+
+    page.freeVertices.Give(retired.vertexStart, retired.vertexCount);
+    page.freeIndexes.Give(retired.indexStart, retired.indexCount);
+    if (page.live > 0)
+    {
+        page.live--;
+    }
+
+    if (page.live != 0)
+    {
+        return;
+    }
+
+    for (size_t slot = 0; slot < g_rigidPages.size(); slot++)
+    {
+        const RigidPage& other = g_rigidPages[slot];
+        if (slot != retired.page && bgfx::isValid(other.vertices) && other.live == 0)
+        {
+            bgfx::destroy(page.vertices);
+            bgfx::destroy(page.indexes);
+            page.vertices.idx = bgfx::kInvalidHandle;
+            page.indexes.idx = bgfx::kInvalidHandle;
+            page.freeVertices.runs.clear();
+            page.freeIndexes.runs.clear();
+            std::fprintf(stderr, "draws: rigid page %u let go (empty)\n", static_cast<u32>(retired.page));
+            return;
+        }
+    }
+}
+
+// The buffers a cached rigid packet's draw binds: its page's and its run of the page's indexes, else its own
+void BindRigidEntry(const DrawCacheEntry* entry)
+{
+    if (entry->page != RigidPageNone)
+    {
+        const RigidPage& page = g_rigidPages[entry->page];
+        bgfx::setVertexBuffer(0, page.vertices);
+        bgfx::setIndexBuffer(page.indexes, entry->pageIndexStart, entry->pageIndexCount);
+        return;
+    }
+
+    bgfx::setVertexBuffer(0, entry->vertices);
+    bgfx::setIndexBuffer(entry->indexes);
+}
+
 void MakeEntries()
 {
     if (g_entriesMade)
@@ -433,6 +761,9 @@ void MakeEntries()
     }
 
     g_entriesMade = true;
+    // Like the retire list below, the pages are the bgfx instance's
+    g_rigidPages.clear();
+    g_retiredPageRuns.clear();
     // The handles in the retire list are the bgfx instance's that is gone with it
     g_retiredBuffers.clear();
     g_drawFrame = 0;
@@ -449,6 +780,7 @@ void MakeEntries()
         entry.skinned = false;
         entry.vertices.idx = bgfx::kInvalidHandle;
         entry.indexes.idx = bgfx::kInvalidHandle;
+        ClearEntryPage(&entry);
         entry.indexCount = 0;
         entry.checksum = 0;
         entry.used = false;
@@ -513,6 +845,7 @@ DrawCacheEntry* TakeEntry()
     entry.skinned = false;
     entry.vertices.idx = bgfx::kInvalidHandle;
     entry.indexes.idx = bgfx::kInvalidHandle;
+    ClearEntryPage(&entry);
     entry.indexCount = 0;
     entry.checksum = 0;
     entry.used = false;
@@ -883,11 +1216,99 @@ u32 RigidDrawKind(u64 state)
     return RigidKindOrdered;
 }
 
+// The occlusion measurement (HostSetOcclusionStats): a pool of bgfx occlusion queries, each held by one submit from the frame it was
+// made until its result is read. bgfx answers a query a few frames after the submit, so a slot is only reused once its result is
+// out, and the pool's size (BGFX_CONFIG_MAX_OCCLUSION_QUERIES is 256) is what bounds how many submits a frame can measure
+constexpr u32 OcclusionSlots = 240;
+
+struct OcclusionSlot
+{
+    bgfx::OcclusionQueryHandle handle;
+    bool inFlight;
+    bool blended;
+    u32 draws;
+};
+
+struct OcclusionTally
+{
+    u32 seen;
+    u32 queried;
+    u32 answered[2];
+    u32 hidden[2];
+    u32 draws;
+    u32 drawsHidden;
+};
+
+OcclusionSlot g_occlusionSlots[OcclusionSlots];
+OcclusionTally g_occlusionTally = {};
+bool g_occlusionStats = false;
+bool g_occlusionReady = false;
+// Where in the frame's submits the measuring starts: a frame with more submits than free queries measures from here to as far as the
+// pool reaches, and the next frame carries on from that submit, so every submit is measured over a few frames rather than the
+// frame's first ones always winning the pool
+u32 g_occlusionCursor = 0;
+u32 g_occlusionSeq = 0;
+u32 g_occlusionReached = 0;
+
+void OcclusionSetup()
+{
+    g_occlusionReady = true;
+    // This bgfx has no caps bit for occlusion queries: a backend without them hands back invalid handles, which the slots skip
+    for (OcclusionSlot& slot : g_occlusionSlots)
+    {
+        slot.handle = bgfx::createOcclusionQuery();
+        slot.inFlight = false;
+    }
+}
+
+// The query a submit carries, or invalid when this one is not measured (the mode is off, it is before the frame's start point, or
+// the pool has no slot whose result is out). draws is how many individual draws the submit's instances stand for
+bgfx::OcclusionQueryHandle OcclusionAcquire(u32 draws, bool blended)
+{
+    if (!g_occlusionStats)
+    {
+        return BGFX_INVALID_HANDLE;
+    }
+
+    if (!g_occlusionReady)
+    {
+        OcclusionSetup();
+        if (!g_occlusionStats)
+        {
+            return BGFX_INVALID_HANDLE;
+        }
+    }
+
+    const u32 seq = g_occlusionSeq++;
+    g_occlusionTally.seen++;
+    if (seq < g_occlusionCursor)
+    {
+        return BGFX_INVALID_HANDLE;
+    }
+
+    for (OcclusionSlot& slot : g_occlusionSlots)
+    {
+        if (!slot.inFlight && bgfx::isValid(slot.handle))
+        {
+            slot.inFlight = true;
+            slot.blended = blended;
+            slot.draws = draws;
+            g_occlusionTally.queried++;
+            g_occlusionReached = seq + 1;
+            return slot.handle;
+        }
+    }
+
+    return BGFX_INVALID_HANDLE;
+}
+
 // A 3D draw's program and state as the overdraw map draws them: the geometry's own vertex shader still places the triangles
-// (skinning included), and the fragment shader adds one step of grey where they are, with the depth test off so nothing hides
-// anything and the draw's own culling kept so no triangle is counted twice for a face the frame never saw. A build with no
-// blobs for the overdraw shader (a backend tools/build_shaders.py did not make) leaves the draw as it is, so the map falls
-// back to the normal picture
+// (skinning included), and the fragment shader adds one step of grey where they are, with the draw's own culling kept so no
+// triangle is counted twice for a face the frame never saw. Two modes: shaded (the default) keeps the draw's own depth test and
+// depth write, so a fragment the frame rejects behind opaque geometry is rejected here too and the map shows only what was
+// actually shaded; all (`--overdraw=all`, `?overdraw=all`) turns the depth test off so nothing hides anything and every triangle
+// counts, hidden ones included, which overstates the cost. A build with no blobs for the overdraw shader (a backend
+// tools/build_shaders.py did not make) leaves the draw as it is, so the map falls back to the normal picture
 void OverdrawDraw(bgfx::ProgramHandle& program, u64& state, bool skinned)
 {
     if (!g_overdraw)
@@ -903,8 +1324,10 @@ void OverdrawDraw(bgfx::ProgramHandle& program, u64& state, bool skinned)
 
     program = map;
     // What the draw keeps of its own state: which way its faces are culled, and whether they are a strip (the screen models')
-    state = (state & (BGFX_STATE_CULL_MASK | BGFX_STATE_PT_MASK)) | BGFX_STATE_WRITE_RGB |
-            BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE) | BGFX_STATE_DEPTH_TEST_ALWAYS;
+    const u64 depth = g_overdrawAll ? BGFX_STATE_DEPTH_TEST_ALWAYS
+                                    : (state & (BGFX_STATE_DEPTH_TEST_MASK | BGFX_STATE_WRITE_Z));
+    state = (state & (BGFX_STATE_CULL_MASK | BGFX_STATE_PT_MASK)) | depth | BGFX_STATE_WRITE_RGB |
+            BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_ONE);
 }
 
 // One group of draws as one instanced submit: the state, the texture and the material's uniforms are its, the matrices its instance data.
@@ -929,8 +1352,7 @@ void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceD
         bgfx::setTexture(0, g_sampler, texture, 0, UINT16_MAX, 0, 1, UINT32_MAX, 0, 0);
     }
 
-    bgfx::setVertexBuffer(0, first.entry->vertices);
-    bgfx::setIndexBuffer(first.entry->indexes);
+    BindRigidEntry(first.entry);
     // Uploaded straight from the queue's own storage rather than through the packed copies: the light set and the
     // material's pair sit contiguous and in the order the shaders' arrays take them (the static_asserts above hold that
     // layout), so a submit saves one 112-byte and one 32-byte copy -- a thousand of each a frame in a busy scene
@@ -941,7 +1363,15 @@ void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceD
     if (arena != nullptr)
     {
         bgfx::setInstanceDataBuffer(arena, arenaStart, count);
-        bgfx::submit(first.view, program);
+        const bgfx::OcclusionQueryHandle query = OcclusionAcquire(count, (state & BGFX_STATE_BLEND_MASK) != 0);
+        if (bgfx::isValid(query))
+        {
+            bgfx::submit(first.view, program, query);
+        }
+        else
+        {
+            bgfx::submit(first.view, program);
+        }
         g_counters.rigidSubmits++;
         return;
     }
@@ -965,15 +1395,23 @@ void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceD
         }
 
         bgfx::setInstanceDataBuffer(&buffer, 0, available);
-        bgfx::submit(first.view, program);
+        const bgfx::OcclusionQueryHandle query = OcclusionAcquire(available, (state & BGFX_STATE_BLEND_MASK) != 0);
+        if (bgfx::isValid(query))
+        {
+            bgfx::submit(first.view, program, query);
+        }
+        else
+        {
+            bgfx::submit(first.view, program);
+        }
         g_counters.rigidSubmits++;
         done += available;
     }
 }
 
 // A queued draw's sort fields packed so the sort moves 32 bytes instead of the ~300-byte RigidQueued: the sort runs over these, then
-// the queue is permuted once. primary is view, programme, texture in that order of significance; secondary is blendFactor then
-// minifiesThroughMips. Integer order of the packed fields equals the field-by-field order
+// the queue is permuted once. primary is view, programme, texture in that order of significance; secondary is blendFactor, then
+// minifiesThroughMips, then the packet's rigid page. Integer order of the packed fields equals the field-by-field order
 struct RigidSortKey
 {
     u64 primary;
@@ -1004,7 +1442,10 @@ void SortRigidQueue()
         RigidSortKey& k = keys[i];
         k.primary = (static_cast<u64>(q.view) << 32) | (static_cast<u64>(q.program.idx) << 16) | static_cast<u64>(q.texture.idx);
         k.state = q.state;
-        k.secondary = (static_cast<u64>(q.blendFactor) << 1) | (q.minifiesThroughMips ? 1u : 0u);
+        // The page is the last of it: below everything a submission shares, it only gathers the draws of one page that are
+        // otherwise free to move, so the backend binds the page's buffers and looks its pipeline up once for the run of them
+        k.secondary = (static_cast<u64>(q.blendFactor) << 17) | (q.minifiesThroughMips ? 0x10000u : 0u) |
+                      static_cast<u64>(q.entry->page);
         k.index = static_cast<u32>(i);
     }
 
@@ -1153,14 +1594,18 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
         }
 
         entry = TakeEntry();
-        const bgfx::Memory* vertices = bgfx::copy(mesh.vertices.data(), static_cast<u32>(mesh.vertices.size()));
-        const bgfx::Memory* indexes =
-            bgfx::copy(mesh.indexes.data(), static_cast<u32>(mesh.indexes.size() * sizeof(u16)));
-        entry->vertices = bgfx::createVertexBuffer(vertices, RigidLayout());
-        entry->indexes = bgfx::createIndexBuffer(indexes);
-        if (!bgfx::isValid(entry->vertices) || !bgfx::isValid(entry->indexes))
+        // Into a shared page when one has room (PackRigidMesh), else buffers of its own as before
+        if (!PackRigidMesh(entry, mesh))
         {
-            return false;
+            const bgfx::Memory* vertices = bgfx::copy(mesh.vertices.data(), static_cast<u32>(mesh.vertices.size()));
+            const bgfx::Memory* indexes =
+                bgfx::copy(mesh.indexes.data(), static_cast<u32>(mesh.indexes.size() * sizeof(u16)));
+            entry->vertices = bgfx::createVertexBuffer(vertices, RigidLayout());
+            entry->indexes = bgfx::createIndexBuffer(indexes);
+            if (!bgfx::isValid(entry->vertices) || !bgfx::isValid(entry->indexes))
+            {
+                return false;
+            }
         }
 
         entry->packet = packet;
@@ -1569,7 +2014,15 @@ bool HostDrawSkinPacket(const u8* packet, u32 packetSize, u32 vertexCount, u32 s
             g_counters.plainDraws++;
         }
     }
-    bgfx::submit(view, drawProgram);
+    const bgfx::OcclusionQueryHandle query = OcclusionAcquire(1, (state & BGFX_STATE_BLEND_MASK) != 0);
+    if (bgfx::isValid(query))
+    {
+        bgfx::submit(view, drawProgram, query);
+    }
+    else
+    {
+        bgfx::submit(view, drawProgram);
+    }
     g_counters.skinDraws++;
     return true;
 }
@@ -1706,14 +2159,85 @@ void HostCountDraw2D()
     g_counters.draw2dDraws++;
 }
 
-void HostSetOverdraw(bool on)
+void HostSetOverdraw(bool on, bool all)
 {
     g_overdraw = on;
+    g_overdrawAll = all;
 }
 
 bool HostOverdraw()
 {
     return g_overdraw;
+}
+
+void HostSetOcclusionStats(bool on)
+{
+    g_occlusionStats = on;
+}
+
+bool HostOcclusionStats()
+{
+    return g_occlusionStats;
+}
+
+void HostOcclusionPoll()
+{
+    if (!g_occlusionStats || !g_occlusionReady)
+    {
+        return;
+    }
+
+    // The frame is over: the next one starts measuring where this one's pool ran out, or from the top when it reached the end of
+    // the frame's submits (g_occlusionSeq is how many this frame made)
+    g_occlusionCursor = g_occlusionReached >= g_occlusionSeq ? 0 : g_occlusionReached;
+    g_occlusionSeq = 0;
+    g_occlusionReached = 0;
+
+    for (OcclusionSlot& slot : g_occlusionSlots)
+    {
+        if (!slot.inFlight)
+        {
+            continue;
+        }
+
+        int32_t samples = 0;
+        const bgfx::OcclusionQueryResult::Enum result = bgfx::getResult(slot.handle, &samples);
+        if (result == bgfx::OcclusionQueryResult::Invisible || result == bgfx::OcclusionQueryResult::Visible)
+        {
+            const u32 kind = slot.blended ? 1u : 0u;
+            g_occlusionTally.answered[kind]++;
+            g_occlusionTally.draws += slot.draws;
+            if (result == bgfx::OcclusionQueryResult::Invisible)
+            {
+                g_occlusionTally.hidden[kind]++;
+                g_occlusionTally.drawsHidden += slot.draws;
+            }
+            slot.inFlight = false;
+        }
+        else if (result == bgfx::OcclusionQueryResult::NoResult)
+        {
+            // The backend dropped the query (a lost frame): free the slot without counting it
+            slot.inFlight = false;
+        }
+    }
+}
+
+bool HostOcclusionLine(char* out, size_t size)
+{
+    if (!g_occlusionStats || !g_occlusionReady)
+    {
+        return false;
+    }
+
+    const OcclusionTally& t = g_occlusionTally;
+    const u32 answered = t.answered[0] + t.answered[1];
+    const auto percent = [](u32 part, u32 whole) { return whole > 0 ? 100.0 * part / whole : 0.0; };
+    std::snprintf(out, size,
+                  "occlusion: groups %u hidden %.0f%% (opaque %.0f%%, blended %.0f%%), draws %u hidden %.0f%%, coverage %.0f%%",
+                  answered, percent(t.hidden[0] + t.hidden[1], answered), percent(t.hidden[0], t.answered[0]),
+                  percent(t.hidden[1], t.answered[1]), t.draws, percent(t.drawsHidden, t.draws), percent(t.queried, t.seen));
+    g_occlusionTally = {};
+    return true;
 }
 
 void HostFlushRigidInstances()
@@ -2467,6 +2991,20 @@ void HostRetireDrawPacket(const u8* packet)
             g_retiredBuffers.push_back(retired);
         }
 
+        // A packed packet's runs of its page wait the same frames before another packet may be written over them
+        if (entry->page != RigidPageNone)
+        {
+            RetiredPageRuns runs;
+            runs.page = entry->page;
+            runs.vertexStart = entry->pageVertexStart;
+            runs.vertexCount = entry->pageVertexCount;
+            runs.indexStart = entry->pageIndexStart;
+            runs.indexCount = entry->pageIndexCount;
+            runs.frame = g_drawFrame;
+            g_retiredPageRuns.push_back(runs);
+            ClearEntryPage(entry);
+        }
+
         g_entryOfPacket.erase({entry->packet, entry->packetSize, entry->skinned});
         entry->packet = nullptr;
         entry->packetSize = 0;
@@ -2522,5 +3060,20 @@ void HostCollectRetiredDrawBuffers()
     }
 
     g_retiredBuffers.resize(kept);
+
+    kept = 0;
+    for (size_t index = 0; index < g_retiredPageRuns.size(); index++)
+    {
+        const RetiredPageRuns retired = g_retiredPageRuns[index];
+        if (g_drawFrame < retired.frame + 2)
+        {
+            g_retiredPageRuns[kept++] = retired;
+            continue;
+        }
+
+        FreePageRuns(retired);
+    }
+
+    g_retiredPageRuns.resize(kept);
 }
 }

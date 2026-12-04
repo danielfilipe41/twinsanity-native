@@ -135,6 +135,14 @@ adding its profile to that platform's backends in `tools/build_shaders.py` and i
 shaderc comes from the bgfx submodule (`third_party/bgfx/.build/<config>/bin/shadercRelease`); `make tools` in
 `third_party/bgfx` builds it when missing.
 
+Movie pictures go up as their three YUV planes (R8 textures) and `fs_movieyuv.sc` converts them to RGBA on the GPU, bit for
+bit what the CPU's `ConvertYuvToRgba` makes. Direct3D has no DXBC blob for that pair (it needs a Windows shaderc and a real
+`d3dcompiler_47.dll`, see [BUILD_WINDOWS.md](BUILD_WINDOWS.md)), so it converts on the CPU, as does any renderer without R8
+textures or RGBA8 targets. Two switches for checking it: `TWINSANITY_MOVIE_CPU=1` forces the CPU conversion, and
+`TWINSANITY_MOVIE_GPU_CHECK=<n>` reads back the first `n` pictures the GPU converts and compares each byte for byte with the
+CPU's conversion of the same picture (one `movie: GPU check` line each on stderr). The movie's close line gives
+`QueuePicture`'s time per picture.
+
 ## WebGPU on the 32-bit desktop builds
 
 WebGPU is **blocked** there. bgfx's WebGPU renderer is written against Dawn's `webgpu.h` and loads `libwebgpu_dawn.so` at

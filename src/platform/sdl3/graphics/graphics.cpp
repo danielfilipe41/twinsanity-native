@@ -844,6 +844,7 @@ void ShowFrameStats(const bgfx::Stats* stats)
     }
 
     g_frameStats.frames++;
+    Platform::Graphics::HostOcclusionPoll();
     // What the frame handed bgfx of its own: the packet draws by path, whose total against bgfx's own count is the rest (the passes,
     // the 2D batch, the particles and the decals). The counters only climb, so the step between two calls is the last frame's
     const Platform::Graphics::HostDrawCounters& counts = Platform::Graphics::HostDrawCounts();
@@ -943,6 +944,15 @@ void ShowFrameStats(const bgfx::Stats* stats)
                      g_frameStats.flushBlended, g_frameStats.parses, views,
                      stats->numPrims[bgfx::Topology::TriList], stats->numTextures, stats->numPrograms,
                      g_frameStats.transientFreeKb, g_frameStats.transientFreeLeastKb);
+    }
+
+    if (Platform::Graphics::HostOcclusionStats())
+    {
+        char line[256];
+        if (Platform::Graphics::HostOcclusionLine(line, sizeof(line)))
+        {
+            std::fprintf(stderr, "%s\n", line);
+        }
     }
 
     g_frameStats.frames = 0;

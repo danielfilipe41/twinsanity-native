@@ -615,14 +615,18 @@ bool DecodeAcCoefficients(BitReader* reader, s16* block, bool intraVlcFormat, bo
 // decode's time (64 of them a block, 6 blocks a macroblock, and a 640x480 frame is 1200 macroblocks). An off-by-half
 // step and a truncation toward zero is that rule.
 //
-// The step is taken in long double on purpose. In double, a value just under a half -- -0.49999999999999994449, which
-// the IDCT does produce -- has `value - 0.5` round to exactly -1.0, so the truncation gave -1 where lround gives 0.
-// x86's long double has a 64-bit mantissa, which holds the sum exactly at these magnitudes (the IDCT's outputs are
-// within a few thousand), so the step neither loses nor gains a bit and the answer is lround's for every value
+// The step is not `value +- 0.5` in double: a value just under a half -- -0.49999999999999994449, which the IDCT does
+// produce -- has `value - 0.5` round to exactly -1.0, so the truncation gave -1 where lround gives 0. Nor is it taken in
+// long double: that is x86's 80-bit type only, and on wasm and AArch64 it is a 128-bit type done in software, a call per
+// add (__addtf3, __extenddftf2), which was a third of the web build's movie decode. The value is split instead into its
+// truncation and its fraction, both exact (the fraction's bits are the value's own, so the subtraction rounds nothing at
+// the IDCT's magnitudes), and the fraction alone says whether the half step is taken. lround's answer for every value,
+// checked against it on 31 million, the halfway cases and their neighbours included, on x86-32, x86-64 and wasm
 inline s32 RoundHalfAwayFromZero(double value)
 {
-    const long double extended = static_cast<long double>(value);
-    return static_cast<s32>(extended >= 0.0L ? extended + 0.5L : extended - 0.5L);
+    const s32 whole = static_cast<s32>(value);
+    const double fraction = value - static_cast<double>(whole);
+    return whole + static_cast<s32>(fraction >= 0.5) - static_cast<s32>(fraction <= -0.5);
 }
 
 // Separable reference IDCT (S.2.5.2 form): float, rounded at the end
@@ -781,16 +785,99 @@ Demux::Demux(const u8* data, u32 size) : m_data(data), m_size(size), m_position(
 {
 }
 
+Demux::Demux() : m_data(nullptr), m_size(0), m_position(0), m_complete(false)
+{
+}
+
+void Demux::Push(const u8* data, u32 length)
+{
+    if (m_complete || length == 0)
+    {
+        return;
+    }
+    // What was taken apart is never read again (a pack starts over from m_position at most): it goes once it is half the
+    // buffer, so the copying stays in proportion to the bytes pushed
+    if (m_position != 0 && m_position >= m_buffer.size() / 2)
+    {
+        m_buffer.erase(m_buffer.begin(), m_buffer.begin() + m_position);
+        m_position = 0;
+    }
+    m_buffer.insert(m_buffer.end(), data, data + length);
+    m_data = m_buffer.data();
+    m_size = static_cast<u32>(m_buffer.size());
+}
+
+void Demux::Finish()
+{
+    m_complete = true;
+}
+
 void Demux::SelectAudioChannel(u32 channel)
 {
     m_audioChannel = channel;
 }
 
+bool Demux::Starve(u32 packStart)
+{
+    if (m_complete)
+    {
+        return false;
+    }
+    m_position = packStart;
+    m_held.clear();
+    m_needsMore = true;
+    return true;
+}
+
+void Demux::Emit(bool video, u32 offset, u32 length, s64 pts, s64 dts,
+                 const ::std::function<void(const VideoPacket&)>& videoOut,
+                 const ::std::function<void(const u8*, u32)>& audioOut)
+{
+    if (!m_complete)
+    {
+        m_held.push_back({video, offset, length, pts, dts});
+        return;
+    }
+    if (video)
+    {
+        VideoPacket packet{m_data + offset, length, pts, dts};
+        videoOut(packet);
+    }
+    else
+    {
+        audioOut(m_data + offset, length);
+    }
+}
+
+void Demux::Release(const ::std::function<void(const VideoPacket&)>& videoOut,
+                    const ::std::function<void(const u8*, u32)>& audioOut)
+{
+    for (const Held& held : m_held)
+    {
+        if (held.video)
+        {
+            VideoPacket packet{m_data + held.offset, held.length, held.pts, held.dts};
+            videoOut(packet);
+        }
+        else
+        {
+            audioOut(m_data + held.offset, held.length);
+        }
+    }
+    m_held.clear();
+}
+
 bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
                  const ::std::function<void(const u8*, u32)>& audio)
 {
+    // Streaming, every way out below that meets the end of the bytes so far goes back to packStart instead (Starve), with
+    // the packets found on the way held back (Emit) until the pack is known to be whole (Release)
+    const u32 packStart = m_position;
+    m_needsMore = false;
+    m_held.clear();
     if (m_position + 4 > m_size)
     {
+        Starve(packStart);
         return false;
     }
     // Expect a pack header 0x000001BA, else scan to the next start code
@@ -798,7 +885,10 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
     u32 at = FindStart(m_data, m_position, m_size, &code);
     if (at >= m_size)
     {
-        m_position = m_size;
+        if (!Starve(packStart))
+        {
+            m_position = m_size;
+        }
         return false;
     }
     m_position = at;
@@ -811,24 +901,35 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
     // Pack header: 0x000001BA + 10 bytes (MPEG-2), then the stuffing its last byte counts (0xFF bytes, at most 7)
     if (m_position + 14 > m_size)
     {
-        m_position = m_size;
+        if (!Starve(packStart))
+        {
+            m_position = m_size;
+        }
         return false;
     }
     const u32 stuffing = static_cast<u32>(m_data[m_position + 13] & 0x07);
     m_position += 14 + stuffing;
     if (m_position > m_size)
     {
-        m_position = m_size;
+        if (!Starve(packStart))
+        {
+            m_position = m_size;
+        }
         return false;
     }
     // System header 0x000001BB: skip by its header_length
     {
         u32 next = 0;
         u32 found = FindStart(m_data, m_position, m_size, &next);
+        if (found >= m_size && Starve(packStart))
+        {
+            return false; // whether a system header starts here is not known yet
+        }
         if (found == m_position && next == 0xBB)
         {
             if (m_position + 6 > m_size)
             {
+                Starve(packStart);
                 return false;
             }
             u32 headerLength = (static_cast<u32>(m_data[m_position + 4]) << 8) | m_data[m_position + 5];
@@ -840,18 +941,23 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
     {
         if (m_position + 4 > m_size)
         {
+            Starve(packStart);
             return false;
         }
         u32 id = 0;
         u32 start = FindStart(m_data, m_position, m_size, &id);
         if (start >= m_size)
         {
-            m_position = m_size;
+            if (!Starve(packStart))
+            {
+                m_position = m_size;
+            }
             return false;
         }
         m_position = start;
         if (id == 0xBA || id == 0xB9)
         {
+            Release(video, audio);
             return true; // next pack or program end: caller calls Next again
         }
         if (id == 0xBB)
@@ -859,6 +965,7 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
             // Late system header: skip
             if (m_position + 6 > m_size)
             {
+                Starve(packStart);
                 return false;
             }
             u32 headerLength = (static_cast<u32>(m_data[m_position + 4]) << 8) | m_data[m_position + 5];
@@ -867,6 +974,7 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
         }
         if (m_position + 6 > m_size)
         {
+            Starve(packStart);
             return false;
         }
         u32 streamId = id;
@@ -875,6 +983,10 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
         // A length of 0 is "unbounded" (some muxes send the video's packets that way): it runs to the next packet-level
         // start code
         u32 packetEnd = packetLength == 0 ? FindPacketBoundary(m_data, headerAt, m_size) : headerAt + packetLength;
+        if (packetEnd >= m_size && (packetLength == 0 || packetEnd > m_size) && Starve(packStart))
+        {
+            return false; // the packet's end has not arrived yet
+        }
         if (packetEnd > m_size)
         {
             packetEnd = m_size;
@@ -917,8 +1029,7 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
         (void)dts;
         if (streamId == 0xE0)
         {
-            VideoPacket packet{m_data + payloadAt, packetEnd - payloadAt, pts, dts};
-            video(packet);
+            Emit(true, payloadAt, packetEnd - payloadAt, pts, dts, video, audio);
         }
         else if (streamId == 0xBD)
         {
@@ -934,18 +1045,17 @@ bool Demux::Next(const ::std::function<void(const VideoPacket&)>& video,
                 u32 channel = m_data[payloadAt + 3];
                 if (first == 0xFF && second == 0xA0 && third == 0x00 && channel == m_audioChannel)
                 {
-                    audio(m_data + payloadAt + 4, packetEnd - payloadAt - 4);
+                    Emit(false, payloadAt + 4, packetEnd - payloadAt - 4, pts, dts, video, audio);
                 }
                 else if (first == 0xFF && second == 0x00 && third == 0x00 && m_data[payloadAt + 3] == 0x00)
                 {
-                    VideoPacket packet{m_data + payloadAt + 4, packetEnd - payloadAt - 4, pts, dts};
-                    video(packet);
+                    Emit(true, payloadAt + 4, packetEnd - payloadAt - 4, pts, dts, video, audio);
                 }
             }
         }
         else if (streamId >= 0xC0 && streamId <= 0xDF)
         {
-            audio(m_data + payloadAt, packetEnd - payloadAt);
+            Emit(false, payloadAt, packetEnd - payloadAt, pts, dts, video, audio);
         }
         m_position = packetEnd;
     }
@@ -1114,6 +1224,25 @@ void Decoder::ScanStream()
         if (code == SequenceHeaderCode)
         {
             FlushBuilding();
+            // Retail repeats its sequence header before every GOP. Parsing one resets the references and the display size,
+            // which was harmless while the whole stream was scanned before the first picture decoded, but a stream fed as
+            // it plays is scanned while pictures before the header still wait to decode. So a header that only repeats the
+            // one in force changes nothing (what it would set is what is set: the stream ends up exactly where scanning all
+            // of it first left it), and one that does change the sequence waits until every picture before it has decoded,
+            // so no picture ever decodes with what came after it, however far ahead the stream was read
+            BitReader probe = reader;
+            const SequenceCheck check = CheckSequence(&probe);
+            if (check == SequenceCheck::Repeat)
+            {
+                m_scan = end;
+                m_extContext = 1;
+                continue;
+            }
+            if (check == SequenceCheck::Changes && !m_queued.empty())
+            {
+                m_scan = at;
+                return;
+            }
             m_scan = end;
             if (ParseSequence(&reader))
             {
@@ -1207,6 +1336,58 @@ void Decoder::FlushBuilding()
 // The sequence header (6.2.2.1, the MSSG sequence_header): coded size,
 // grid and quantiser matrices. The display size starts at the coded size;
 // the display extension may shrink it later.
+// Reads a sequence header's values without applying them (ParseSequence's reads, kept in step with it) and says whether they
+// repeat the sequence in force: the same size, frame rate and quantiser matrices
+Decoder::SequenceCheck Decoder::CheckSequence(BitReader* reader)
+{
+    u32 horizontal = reader->GetBits(12);
+    u32 vertical = reader->GetBits(12);
+    reader->SkipBits(4); // aspect_ratio_information
+    u32 frameRateCode = reader->GetBits(4);
+    reader->SkipBits(18 + 1 + 10 + 1);
+    if (reader->error || horizontal == 0 || vertical == 0 || horizontal > 4096 || vertical > 4096)
+    {
+        return SequenceCheck::Unreadable;
+    }
+    u8 intra[64];
+    u8 nonIntra[64];
+    bool loadIntra = reader->GetBit() != 0;
+    for (u32 i = 0; i < 64; i++)
+    {
+        intra[i] = DefaultIntra[i];
+    }
+    if (loadIntra)
+    {
+        for (u32 i = 0; i < 64; i++)
+        {
+            intra[ZigZag[i]] = static_cast<u8>(reader->GetBits(8));
+        }
+    }
+    bool loadNonIntra = reader->GetBit() != 0;
+    for (u32 i = 0; i < 64; i++)
+    {
+        nonIntra[i] = 16;
+    }
+    if (loadNonIntra)
+    {
+        for (u32 i = 0; i < 64; i++)
+        {
+            nonIntra[ZigZag[i]] = static_cast<u8>(reader->GetBits(8));
+        }
+    }
+    if (reader->error)
+    {
+        return SequenceCheck::Unreadable;
+    }
+    if (m_mbWidth != 0 && horizontal == m_sequenceWidth && vertical == m_sequenceHeight &&
+        frameRateCode == m_frameRateCode && std::memcmp(intra, m_intraMatrix, 64) == 0 &&
+        std::memcmp(nonIntra, m_nonIntraMatrix, 64) == 0)
+    {
+        return SequenceCheck::Repeat;
+    }
+    return SequenceCheck::Changes;
+}
+
 bool Decoder::ParseSequence(BitReader* reader)
 {
     u32 horizontal = reader->GetBits(12);
@@ -1276,6 +1457,8 @@ bool Decoder::ParseSequence(BitReader* reader)
     m_haveFuture = false;
     m_width = horizontal;
     m_height = vertical;
+    m_sequenceWidth = horizontal;
+    m_sequenceHeight = vertical;
     m_progressiveSequence = true;
     m_frameRateCode = frameRateCode;
     return true;
@@ -1468,7 +1651,21 @@ Decoder::Decoder()
 }
 void Decoder::Feed(const u8* data, u32 length)
 {
+    // The scan never looks back before m_scan (every chunk behind it is queued or skipped, and copied out), so a stream fed
+    // as it plays lets go of those bytes once they are half of what is held: nothing changes but the offsets, which all
+    // count from m_scan. A stream fed whole before the first picture is never scanned in between and keeps all of it
+    if (m_scan >= 0x10000 && m_scan >= m_stream.size() / 2)
+    {
+        m_stream.erase(m_stream.begin(), m_stream.begin() + m_scan);
+        m_scan = 0;
+    }
     m_stream.insert(m_stream.end(), data, data + length);
+}
+
+u32 Decoder::PendingPictures()
+{
+    ScanStream();
+    return static_cast<u32>(m_queued.size());
 }
 
 

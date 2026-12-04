@@ -10,10 +10,18 @@
 
 namespace SdlAudio
 {
-// The movie's demuxed PCM, 48 kHz stereo: handed over whole when it is opened, started with its volume (0 to 1), and let go
-// when the movie is closed. It plays outside the module's voices, as the movie's sound does on the PS2, where it goes through
-// libsdr into the processor's input.
-void MoviePcmOpen(u32 frames, const s16* stereo);
+// The movie's demuxed PCM, 48 kHz stereo: opened empty when the movie is, appended to as the movie's file is read (the room
+// for all of it can be reserved up front, so an append never moves what the device is playing), ended once the last of it is
+// in, started with its volume (0 to 1), and let go when the movie is closed. It plays outside the module's voices, as the
+// movie's sound does on the PS2, where it goes through libsdr into the processor's input. Until it is ended, a device that
+// catches up with the appends plays silence for the frames that are missing and keeps counting them, so the sound stays on
+// the movie's clock; once it is ended, running out is the sound's end
+void MoviePcmOpen();
+void MoviePcmReserve(u32 frames);
+void MoviePcmAppend(u32 frames, const s16* stereo);
+void MoviePcmEnd();
+// The frames appended that the device has not played yet
+u32 MoviePcmAhead();
 void MoviePcmStart(f32 volume);
 void MoviePcmStop();
 

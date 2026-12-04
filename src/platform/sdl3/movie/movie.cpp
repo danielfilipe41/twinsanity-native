@@ -1,13 +1,18 @@
 // Movie player: Platform::Movie over the software MPEG-2 core (mpeg2.h). The PS2's player
 // (src/platform/ps2/movie/player.cpp) streams sectors, decodes on the IPU into the depth buffer's page and draws
-// bucket-27 sprites from the vertical blank; the host reads the whole PSS through Platform::Files, demuxes up front,
-// decodes to planar YUV and presents through bgfx view 27 (the Movies bucket), converting to RGBA
-// on the CPU (BT.601 studio swing, clamped; one 640x480 convert per frame) because the shared 2D program only samples
-// RGBA. LentMemorySize bytes are lent until Close and ignored (heap vectors, so nullptr is safe); the selected PCM
-// sub-stream goes to the movie's own PCM at Open, playing like retail's ring until Close.
+// bucket-27 sprites from the vertical blank; the host streams the PSS through Platform::Files too -- Open reads only the
+// head the first pictures and the first of the sound need, and every Step reads on (a bounded amount, only as far as it
+// has to stay ahead), demuxes what came in, feeds the video to the decoder and appends the sound -- decodes to planar YUV
+// and presents through bgfx view 27 (the Movies bucket). The shared 2D program only samples RGBA, so each picture's three
+// planes go up as R8 textures and a pass of their own (view 38, fs_movieyuv.sc) converts them on the GPU into an RGBA8
+// target the picture's size (BT.601 studio swing, clamped, bit-identical to ConvertYuvToRgba), which the draw samples as
+// it would an uploaded picture. ConvertYuvToRgba on the CPU is the fallback (no shader blob for the renderer, no R8 or
+// RGBA8 target, TWINSANITY_MOVIE_CPU=1) and what the debug checksum is hashed from, on demand. LentMemorySize bytes are lent until Close and ignored (heap vectors, so nullptr is safe); the selected PCM
+// sub-stream goes to the movie's own PCM as it is read, playing like retail's ring until Close.
 #include "../audio/audio.h"
 #include "../graphics/host_graphics.h"
 #include "../graphics/draws_host.h"
+#include "../graphics/host_shaders.h"
 #include "movie_debug.h"
 #include "mpeg2.h"
 #include "platform/files.h"
@@ -18,16 +23,28 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
+
 // BgfxWindowWidth/Height live in the graphics context's header, which pulls SDL headers; the movie only needs the
 // two sizes, restated here (entry.cpp's fixed 960x540 window)
 // The Movies bucket's view: the picture quad draws here, over the frame's view 0
 constexpr bgfx::ViewId MovieView = 27;
+// The picture's YUV-to-RGB pass, into the movie's own target: ordered just before the Movies bucket (bgfx_context.cpp
+// OrderViews), so the draw in view 27 samples the picture converted in the same frame
+constexpr bgfx::ViewId MovieConvertView = 38;
+// TWINSANITY_MOVIE_GPU_CHECK's readback: a blit of the converted picture, in a view after the conversion's (a view's blits
+// run before its draws, so the conversion's own view would copy the previous picture)
+constexpr bgfx::ViewId MovieCheckView = 39;
 
 // A quad vertex matching the shared 2D program's layout (Position 3f, TexCoord0 2f, Color0 4f): kept local so this
 // file never touches the sibling-owned 2D objects
@@ -73,8 +90,31 @@ constexpr u32 AudioHeaderBytes = 0x28;
 constexpr u32 AudioHeaderRate = 12;
 constexpr u32 AudioHeaderChannels = 16;
 constexpr u32 AudioHeaderInterleave = 20;
+constexpr u32 AudioHeaderBodySize = 36;
 constexpr s32 MoviePcmRate = 48000;
 constexpr s32 MoviePcmChannels = 2;
+
+// The streaming's sizes. A read is a piece at a time (the web build's file layer fetches the disc in 256 KB chunks, so a
+// piece is a quarter of one fetch). Open reads until the first pictures and a half second of sound are in, but never more than
+// its cap; a Step reads only while the stream is less than the lead ahead of what plays, and never more than its budget,
+// which is about five times what a retail PSS (video and sound, ~53 KB) spends in a picture's time, so the read
+// keeps up from a Step at the movie's rate, and pulls ahead from a host that steps faster. A decoder that runs dry all the
+// same (a stall) reads on right there, a piece at a time, until it has its picture
+constexpr u32 ReadPieceBytes = 0x10000;
+constexpr u32 OpenReadBytes = 0x100000;
+constexpr u32 StepReadBytes = 0x40000;
+constexpr u32 OpenLeadPictures = 4;
+constexpr u32 OpenLeadAudioFrames = MoviePcmRate / 2;
+constexpr u32 LeadPictures = 30;
+constexpr u32 LeadAudioFrames = MoviePcmRate * 3 / 2;
+
+// The selected sound's state as the stream is read: its header not all in yet, then playable (48 kHz stereo) or not
+enum class AudioState : u8
+{
+    Header,
+    Streaming,
+    Silent,
+};
 
 struct HostPlayer
 {
@@ -82,18 +122,31 @@ struct HostPlayer
     bool finished = false;
     void (*present)() = nullptr;
     u32 audioChannel = 0;
-    // The file's bytes (the demuxer points into these, so they outlive it), the demuxer and the video decoder
-    std::vector<u8> fileBytes;
+    // The file, open while there is more of it to read: its size, how much has been read, and the piece read into. The
+    // demuxer keeps what it has not taken apart yet; demuxDone once it has reached the end (or given up on a bad stream)
+    s32 descriptor = -1;
+    u32 fileSize = 0;
+    u32 fileRead = 0;
+    std::vector<u8> piece;
     std::unique_ptr<HostMovie::Demux> demux;
+    bool demuxDone = false;
     HostMovie::Decoder decoder;
     // The selected PCM sub-stream: its total bytes, its first bytes, its
-    // header's bytes so far and its body's bytes past the header
+    // header's bytes so far and its body's bytes past the header that are
+    // not a whole left-right pair of blocks yet
     u32 audioBytes = 0;
     u8 audioProbe[AudioProbeBytes] = {};
     u32 audioProbeLength = 0;
     u8 audioHeader[AudioHeaderBytes] = {};
     u32 audioHeaderBytes = 0;
+    AudioState audioState = AudioState::Header;
+    u32 audioInterleave = 0;
     std::vector<u8> audioBody;
+    std::vector<s16> stereo;
+    // Times the decoder ran dry and a Step had to read on before it had its picture, and the longest a Step's read-ahead
+    // took (the log at Close)
+    u32 starved = 0;
+    std::chrono::steady_clock::duration worstReadAhead{};
     // Retail's staging, exactly: the last decoded picture (player->decoded) waits while fewer than two queue
     HostMovie::YuvFrame staging;
     bool stagingValid = false;
@@ -102,14 +155,29 @@ struct HostPlayer
     // The picture on screen (QueuePicture's), its CPU-converted RGBA, its checksum and its bgfx texture
     HostMovie::YuvFrame current;
     bool hasCurrent = false;
+    // The CPU conversion: made by the fallback's upload, or on demand for the checksum. rgbaCurrent is whether it holds
+    // the current picture's
     std::vector<u8> rgba;
+    bool rgbaCurrent = false;
     u32 lastChecksum = 0;
     // lastChecksum is only read by debug/test code: hashed from rgba on demand instead of every picture
     bool checksumDirty = false;
     u32 presented = 0;
+    // The fallback's picture: the CPU's RGBA, uploaded
     bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
     u32 textureWidth = 0;
     u32 textureHeight = 0;
+    // The GPU path: the three planes (Y, Cb, Cr) as R8 textures, and the RGBA8 target the conversion pass writes (its
+    // texture is what the draw samples). gpuPicture is whether the picture on screen is the target's (else the fallback's)
+    bgfx::TextureHandle planes[3] = {BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE};
+    bgfx::FrameBufferHandle converted = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle convertedTexture = BGFX_INVALID_HANDLE;
+    u32 convertedWidth = 0;
+    u32 convertedHeight = 0;
+    bool gpuPicture = false;
+    // QueuePicture's own time over the movie (the log at Close)
+    std::chrono::steady_clock::duration queueTime{};
+    u32 queueCount = 0;
     u32 frames = 0;
     // The next present's scheduled time (WaitFrame paces to the movie's frame rate; the host loop is unpaced)
     std::chrono::steady_clock::time_point nextPresent{};
@@ -236,16 +304,646 @@ void DropTexture(HostPlayer* host)
     host->textureHeight = 0;
 }
 
+// The GPU path's planes and target let go (Close, a new picture size, or a creation that failed)
+void DropConverted(HostPlayer* host)
+{
+    const bool live = GpuReady();
+    for (bgfx::TextureHandle& plane : host->planes)
+    {
+        if (bgfx::isValid(plane) && live)
+        {
+            bgfx::destroy(plane);
+        }
+        plane = BGFX_INVALID_HANDLE;
+    }
+    // The target owns its texture (created with destroyTexture set), so the one handle takes both
+    if (bgfx::isValid(host->converted) && live)
+    {
+        bgfx::destroy(host->converted);
+    }
+    host->converted = BGFX_INVALID_HANDLE;
+    host->convertedTexture = BGFX_INVALID_HANDLE;
+    host->convertedWidth = 0;
+    host->convertedHeight = 0;
+    host->gpuPicture = false;
+}
+
+// The conversion pass's program and uniforms, made once for every player (like the screen filter's, screenfx.cpp). usable
+// is false where the pass can't run and every picture takes the CPU path instead: a renderer this build has no blob for
+// (HostCreateShader's invalid handle: Direct3D without the movie's DXBC, Metal), a renderer without R8 textures or RGBA8
+// targets (or with R8 only emulated, which would repack the planes), or TWINSANITY_MOVIE_CPU=1
+struct MovieYuvPass
+{
+    bool made = false;
+    bool usable = false;
+    bgfx::ProgramHandle program = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle samplers[3] = {BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE};
+    bgfx::UniformHandle size = BGFX_INVALID_HANDLE;
+};
+MovieYuvPass g_yuvPass;
+
+bool MakeYuvPass()
+{
+    if (g_yuvPass.made)
+    {
+        return g_yuvPass.usable;
+    }
+    g_yuvPass.made = true;
+    const char* forced = std::getenv("TWINSANITY_MOVIE_CPU");
+    if (forced != nullptr && std::strcmp(forced, "0") != 0)
+    {
+        std::fprintf(stderr, "movie: TWINSANITY_MOVIE_CPU set, pictures convert on the CPU\n");
+        return false;
+    }
+    const bgfx::Caps* caps = bgfx::getCaps();
+    const u32 r8 = caps->formats[bgfx::TextureFormat::R8];
+    const u32 rgba8 = caps->formats[bgfx::TextureFormat::RGBA8];
+    if ((r8 & BGFX_CAPS_FORMAT_TEXTURE_2D) == 0 || (r8 & BGFX_CAPS_FORMAT_TEXTURE_2D_EMULATED) != 0 ||
+        (rgba8 & BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER) == 0)
+    {
+        std::fprintf(stderr, "movie: the %s renderer has no R8 texture or RGBA8 target, pictures convert on the CPU\n",
+                     bgfx::getRendererName(bgfx::getRendererType()));
+        return false;
+    }
+    bgfx::ShaderHandle vs = Platform::Graphics::HostCreateShader(Platform::Graphics::HostShader::MovieYuvVertex);
+    bgfx::ShaderHandle fs = Platform::Graphics::HostCreateShader(Platform::Graphics::HostShader::MovieYuvFragment);
+    if (!bgfx::isValid(vs) || !bgfx::isValid(fs))
+    {
+        if (bgfx::isValid(vs))
+        {
+            bgfx::destroy(vs);
+        }
+        if (bgfx::isValid(fs))
+        {
+            bgfx::destroy(fs);
+        }
+        std::fprintf(stderr, "movie: no YUV shader for the %s renderer, pictures convert on the CPU\n",
+                     bgfx::getRendererName(bgfx::getRendererType()));
+        return false;
+    }
+    g_yuvPass.program = bgfx::createProgram(vs, fs, true);
+    if (!bgfx::isValid(g_yuvPass.program))
+    {
+        std::fprintf(stderr, "movie: the YUV program failed, pictures convert on the CPU\n");
+        return false;
+    }
+    g_yuvPass.samplers[0] = bgfx::createUniform("s_movieY", bgfx::UniformType::Sampler);
+    g_yuvPass.samplers[1] = bgfx::createUniform("s_movieCb", bgfx::UniformType::Sampler);
+    g_yuvPass.samplers[2] = bgfx::createUniform("s_movieCr", bgfx::UniformType::Sampler);
+    g_yuvPass.size = bgfx::createUniform("u_movieSize", bgfx::UniformType::Vec4);
+    g_yuvPass.usable = true;
+    return true;
+}
+
+// A fullscreen triangle's vertex for the conversion pass: clip-space position only (fs_movieyuv.sc addresses the planes by
+// the pixel it writes)
+struct MovieYuvVertex
+{
+    f32 x;
+    f32 y;
+    f32 z;
+};
+
+bgfx::VertexLayout MovieYuvLayout()
+{
+    bgfx::VertexLayout layout;
+    layout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
+    return layout;
+}
+
+// TWINSANITY_MOVIE_GPU_CHECK=<n>: the first n pictures the GPU converts are read back and compared byte for byte with
+// ConvertYuvToRgba's (one line each on stderr), one at a time. The readback is asynchronous: the comparison waits a few
+// pictures for the frames that carry it out, and the CPU's conversion of the same picture waits beside it. The blit copies
+// what the target holds at the end of the frame it was asked in, which is the checked picture because every QueuePicture
+// is a frame of its own (it follows a present)
+struct MovieGpuCheck
+{
+    u32 wanted = 0;
+    u32 started = 0;
+    u32 identical = 0;
+    u32 different = 0;
+    bool pending = false;
+    u32 pendingPicture = 0;
+    u32 waited = 0;
+    u32 width = 0;
+    u32 height = 0;
+    bgfx::TextureHandle readback = BGFX_INVALID_HANDLE;
+    // The read's destination is handed to bgfx until its frame has run: a check abandoned before then (a Close) lets the
+    // buffer go rather than freeing it under the renderer
+    std::vector<u8>* gpu = nullptr;
+    std::vector<u8> cpu;
+};
+MovieGpuCheck g_gpuCheck;
+
+u32 GpuChecksWanted()
+{
+    static const u32 wanted = [] {
+        const char* value = std::getenv("TWINSANITY_MOVIE_GPU_CHECK");
+        return value != nullptr ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0u;
+    }();
+    return wanted;
+}
+
+void EndGpuCheck(bool abandon)
+{
+    if (bgfx::isValid(g_gpuCheck.readback) && GpuReady())
+    {
+        bgfx::destroy(g_gpuCheck.readback);
+    }
+    g_gpuCheck.readback = BGFX_INVALID_HANDLE;
+    if (!abandon)
+    {
+        delete g_gpuCheck.gpu;
+    }
+    g_gpuCheck.gpu = nullptr;
+    g_gpuCheck.pending = false;
+}
+
+// A pending check's comparison, once its readback has had the frames to land (every alpha the pass writes is 255, and the
+// buffer starts at 0, so a read that hasn't landed yet shows)
+void PollGpuCheck()
+{
+    if (!g_gpuCheck.pending || ++g_gpuCheck.waited < 4)
+    {
+        return;
+    }
+    const std::vector<u8>& gpu = *g_gpuCheck.gpu;
+    bool landed = true;
+    for (size_t at = 3; at < gpu.size(); at += 4)
+    {
+        if (gpu[at] != 0xFF)
+        {
+            landed = false;
+            break;
+        }
+    }
+    if (!landed && g_gpuCheck.waited < 60)
+    {
+        return;
+    }
+    size_t mismatches = 0;
+    size_t first = 0;
+    for (size_t at = 0; at < gpu.size(); at++)
+    {
+        if (gpu[at] != g_gpuCheck.cpu[at])
+        {
+            if (mismatches == 0)
+            {
+                first = at;
+            }
+            mismatches++;
+        }
+    }
+    if (mismatches == 0)
+    {
+        g_gpuCheck.identical++;
+        std::fprintf(stderr, "movie: GPU check, picture %u (%ux%u, %s): identical to the CPU's, %zu bytes\n",
+                     g_gpuCheck.pendingPicture, g_gpuCheck.width, g_gpuCheck.height,
+                     bgfx::getRendererName(bgfx::getRendererType()), gpu.size());
+    }
+    else
+    {
+        g_gpuCheck.different++;
+        const size_t pixel = first / 4;
+        std::fprintf(stderr,
+                     "movie: GPU check, picture %u (%ux%u, %s): %zu of %zu bytes DIFFER%s, first at pixel (%zu, %zu) "
+                     "channel %zu: GPU %u, CPU %u\n",
+                     g_gpuCheck.pendingPicture, g_gpuCheck.width, g_gpuCheck.height,
+                     bgfx::getRendererName(bgfx::getRendererType()), mismatches, gpu.size(),
+                     landed ? "" : " (the readback never landed)", pixel % g_gpuCheck.width,
+                     pixel / g_gpuCheck.width, first % 4, gpu[first], g_gpuCheck.cpu[first]);
+    }
+    EndGpuCheck(false);
+}
+
+// Starts a check on the picture just converted, when one is wanted and none is pending
+void StartGpuCheck(HostPlayer* host)
+{
+    if (g_gpuCheck.pending || g_gpuCheck.started >= GpuChecksWanted())
+    {
+        return;
+    }
+    const u32 width = host->convertedWidth;
+    const u32 height = host->convertedHeight;
+    g_gpuCheck.readback = bgfx::createTexture2D(static_cast<u16>(width), static_cast<u16>(height), false, 1,
+                                                bgfx::TextureFormat::RGBA8,
+                                                BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK | BGFX_SAMPLER_POINT |
+                                                    BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+    if (!bgfx::isValid(g_gpuCheck.readback))
+    {
+        return;
+    }
+    g_gpuCheck.started++;
+    g_gpuCheck.pending = true;
+    g_gpuCheck.pendingPicture = host->presented;
+    g_gpuCheck.waited = 0;
+    g_gpuCheck.width = width;
+    g_gpuCheck.height = height;
+    g_gpuCheck.gpu = new std::vector<u8>(static_cast<size_t>(width) * height * 4, 0);
+    ConvertYuvToRgba(host->current, &g_gpuCheck.cpu);
+    bgfx::setViewRect(MovieCheckView, 0, 0, static_cast<u16>(width), static_cast<u16>(height));
+    bgfx::blit(MovieCheckView, {.handle = g_gpuCheck.readback}, {.handle = host->convertedTexture});
+    bgfx::read({.handle = g_gpuCheck.readback}, g_gpuCheck.gpu->data());
+}
+
+// The GPU path: the current picture's planes uploaded as they are (each at its own pitch, so nothing is repacked: the copy
+// bgfx needs, 1.5 bytes a pixel, is the CPU's whole cost) and the conversion pass submitted into the movie's target. False
+// where it can't (no pass on this renderer, a picture the planes can't describe, an object that failed): the picture then
+// takes the CPU path
+bool ConvertOnGpu(HostPlayer* host)
+{
+    const HostMovie::YuvFrame& frame = host->current;
+    const u32 width = frame.width;
+    const u32 height = frame.height;
+    const u32 chromaWidth = width / 2;
+    const u32 chromaHeight = height / 2;
+    const size_t lumaBytes = static_cast<size_t>(width) * height;
+    const size_t chromaBytes = static_cast<size_t>(chromaWidth) * chromaHeight;
+    // Odd sizes and short frames are ConvertYuvToRgba's edge cases (a last column/row past the chroma planes, the zero
+    // fill, the grey of a picture without chroma): the CPU keeps them. MPEG-2's pictures are whole macroblocks, so these
+    // never come up in a retail stream
+    if ((width & 1) != 0 || (height & 1) != 0 || width > 0xFFFF || height > 0xFFFF ||
+        frame.pixels.size() < lumaBytes + chromaBytes * 2 || !MakeYuvPass())
+    {
+        return false;
+    }
+    if (bgfx::getAvailTransientVertexBuffer(3, MovieYuvLayout()) != 3)
+    {
+        return false;
+    }
+    if (!bgfx::isValid(host->converted) || host->convertedWidth != width || host->convertedHeight != height)
+    {
+        DropConverted(host);
+        // Point-sampled and clamped: the shader reads every texel at its centre, so nothing is ever blended
+        const u64 planeFlags = BGFX_SAMPLER_POINT | BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+        host->planes[0] = bgfx::createTexture2D(static_cast<u16>(width), static_cast<u16>(height), false, 1,
+                                                bgfx::TextureFormat::R8, planeFlags, nullptr);
+        for (u32 plane = 1; plane < 3; plane++)
+        {
+            host->planes[plane] = bgfx::createTexture2D(static_cast<u16>(chromaWidth), static_cast<u16>(chromaHeight),
+                                                        false, 1, bgfx::TextureFormat::R8, planeFlags, nullptr);
+        }
+        // The target's texture carries the CPU picture's sampler state (BGFX_TEXTURE_NONE's defaults: filtered, wrapped),
+        // not createFrameBuffer's clamped default, so the draw samples it exactly as it sampled the uploaded picture
+        host->convertedTexture = bgfx::createTexture2D(static_cast<u16>(width), static_cast<u16>(height), false, 1,
+                                                       bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT, nullptr);
+        if (bgfx::isValid(host->convertedTexture))
+        {
+            host->converted = bgfx::createFrameBuffer(1, &host->convertedTexture, true);
+            if (!bgfx::isValid(host->converted))
+            {
+                bgfx::destroy(host->convertedTexture);
+                host->convertedTexture = BGFX_INVALID_HANDLE;
+            }
+        }
+        if (!bgfx::isValid(host->planes[0]) || !bgfx::isValid(host->planes[1]) || !bgfx::isValid(host->planes[2]) ||
+            !bgfx::isValid(host->converted))
+        {
+            DropConverted(host);
+            return false;
+        }
+        host->convertedWidth = width;
+        host->convertedHeight = height;
+    }
+    // Copies, not bgfx::makeRef over the frame: a reference has to stay unchanged for two bgfx::frame calls (bgfx.h's note
+    // on makeRef), and this is the player's own picture, replaced at the next QueuePicture
+    const u8* luma = frame.pixels.data();
+    bgfx::updateTexture2D(host->planes[0], 0, 0, 0, 0, static_cast<u16>(width), static_cast<u16>(height),
+                          bgfx::copy(luma, static_cast<u32>(lumaBytes)), static_cast<u16>(width));
+    for (u32 plane = 1; plane < 3; plane++)
+    {
+        const u8* chroma = luma + lumaBytes + chromaBytes * (plane - 1);
+        bgfx::updateTexture2D(host->planes[plane], 0, 0, 0, 0, static_cast<u16>(chromaWidth),
+                              static_cast<u16>(chromaHeight), bgfx::copy(chroma, static_cast<u32>(chromaBytes)),
+                              static_cast<u16>(chromaWidth));
+    }
+    // One triangle over the whole target
+    bgfx::TransientVertexBuffer buffer;
+    bgfx::allocTransientVertexBuffer(&buffer, 3, MovieYuvLayout());
+    auto* at = reinterpret_cast<MovieYuvVertex*>(buffer.data);
+    at[0] = {-1.0f, -1.0f, 0.0f};
+    at[1] = {3.0f, -1.0f, 0.0f};
+    at[2] = {-1.0f, 3.0f, 0.0f};
+    bgfx::setViewMode(MovieConvertView, bgfx::ViewMode::Sequential);
+    bgfx::setViewRect(MovieConvertView, 0, 0, static_cast<u16>(width), static_cast<u16>(height));
+    bgfx::setViewFrameBuffer(MovieConvertView, host->converted);
+    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A);
+    for (u32 plane = 0; plane < 3; plane++)
+    {
+        bgfx::setTexture(static_cast<u8>(plane), g_yuvPass.samplers[plane], host->planes[plane]);
+    }
+    const f32 size[4] = {static_cast<f32>(width), static_cast<f32>(height), static_cast<f32>(chromaWidth),
+                         static_cast<f32>(chromaHeight)};
+    bgfx::setUniform(g_yuvPass.size, size);
+    bgfx::setVertexBuffer(0, &buffer);
+    bgfx::submit(MovieConvertView, g_yuvPass.program);
+    host->gpuPicture = true;
+    return true;
+}
+
+// The CPU conversion of the current picture, made only when something asks for it (the fallback's upload, the checksum)
+void ConvertCurrentOnCpu(HostPlayer* host)
+{
+    if (!host->rgbaCurrent)
+    {
+        ConvertYuvToRgba(host->current, &host->rgba);
+        host->rgbaCurrent = true;
+    }
+}
+
+s32 AudioHeaderField(const HostPlayer* host, u32 at)
+{
+    return static_cast<s32>(host->audioHeader[at]) | (static_cast<s32>(host->audioHeader[at + 1]) << 8) |
+           (static_cast<s32>(host->audioHeader[at + 2]) << 16) | (static_cast<s32>(host->audioHeader[at + 3]) << 24);
+}
+
+// The selected channel's header is all in: parses it (rate, channels, interleave) and decides whether the sound plays.
+// Anything but 48 kHz stereo stays silent: every retail PSS is that. The body's size, as the header gives it (no more than
+// the file), reserves the mixer's room for all of it, so the appends never move the frames the device is playing
+void BeginMovieAudio(HostPlayer* host)
+{
+    s32 rate = AudioHeaderField(host, AudioHeaderRate);
+    s32 channels = AudioHeaderField(host, AudioHeaderChannels);
+    s32 interleave = AudioHeaderField(host, AudioHeaderInterleave);
+    if (rate != MoviePcmRate || channels != MoviePcmChannels || interleave <= 0)
+    {
+        host->audioState = AudioState::Silent;
+        SdlAudio::MoviePcmEnd();
+        return;
+    }
+    host->audioState = AudioState::Streaming;
+    host->audioInterleave = static_cast<u32>(interleave);
+    u32 body = static_cast<u32>(AudioHeaderField(host, AudioHeaderBodySize));
+    if (body > host->fileSize)
+    {
+        body = host->fileSize;
+    }
+    SdlAudio::MoviePcmReserve(body / (static_cast<u32>(sizeof(s16)) * MoviePcmChannels));
+}
+
+// The body's bytes as they are demuxed: blocks of interleave bytes alternating left, right (like the music banks'),
+// de-interleaved into stereo frames a whole pair of blocks at a time and handed to the mixer; a pair not all in yet waits
+// for the rest. The pairs count from the body's start as they did over the whole body, and a last block without its
+// partner is left out the same way, so the frames are the same ones
+void AppendMovieAudio(HostPlayer* host, const u8* data, u32 length)
+{
+    if (host->audioState != AudioState::Streaming || length == 0)
+    {
+        return;
+    }
+    host->audioBody.insert(host->audioBody.end(), data, data + length);
+    const u32 pairBytes = host->audioInterleave * MoviePcmChannels;
+    const u32 pairs = static_cast<u32>(host->audioBody.size()) / pairBytes;
+    if (pairs == 0)
+    {
+        return;
+    }
+    const u32 blockSamples = host->audioInterleave / 2;
+    const auto* raw = reinterpret_cast<const s16*>(host->audioBody.data());
+    host->stereo.resize(static_cast<size_t>(pairs) * blockSamples * MoviePcmChannels);
+    size_t outIndex = 0;
+    for (u32 pair = 0; pair < pairs; pair++)
+    {
+        const s16* leftBlock = raw + static_cast<size_t>(pair * 2) * blockSamples;
+        const s16* rightBlock = raw + static_cast<size_t>(pair * 2 + 1) * blockSamples;
+        for (u32 sample = 0; sample < blockSamples; sample++)
+        {
+            host->stereo[outIndex++] = leftBlock[sample];
+            host->stereo[outIndex++] = rightBlock[sample];
+        }
+    }
+    if (!host->stereo.empty())
+    {
+        SdlAudio::MoviePcmAppend(static_cast<u32>(host->stereo.size()) / MoviePcmChannels, host->stereo.data());
+    }
+    host->audioBody.erase(host->audioBody.begin(), host->audioBody.begin() + static_cast<size_t>(pairs) * pairBytes);
+}
+
+// The selected channel's stream: its 0x28 header (SShd then SSbd, like
+// retail's MovieAudioHeader) then its body. The header can span packets,
+// so it accumulates aside until complete, the body after it.
+void TakeMovieAudio(HostPlayer* host, const u8* data, u32 length)
+{
+    host->audioBytes += length;
+    u32 take = length;
+    if (take > AudioProbeBytes - host->audioProbeLength)
+    {
+        take = AudioProbeBytes - host->audioProbeLength;
+    }
+    if (take != 0)
+    {
+        std::memcpy(host->audioProbe + host->audioProbeLength, data, take);
+        host->audioProbeLength += take;
+    }
+    u32 headerMissing = AudioHeaderBytes > host->audioHeaderBytes ? AudioHeaderBytes - host->audioHeaderBytes : 0;
+    if (headerMissing != 0)
+    {
+        u32 headerTake = length < headerMissing ? length : headerMissing;
+        std::memcpy(host->audioHeader + host->audioHeaderBytes, data, headerTake);
+        host->audioHeaderBytes += headerTake;
+        data += headerTake;
+        length -= headerTake;
+        if (host->audioHeaderBytes == AudioHeaderBytes)
+        {
+            BeginMovieAudio(host);
+        }
+    }
+    AppendMovieAudio(host, data, length);
+}
+
+void CloseMovieFile(HostPlayer* host)
+{
+    if (host->descriptor >= 0)
+    {
+        Platform::Files::Close(host->descriptor);
+        host->descriptor = -1;
+    }
+}
+
+// The demuxer has reached the stream's end (or stopped at a bad stream, as the whole-file demux did): nothing more is read,
+// and the sound is all in -- a pair of blocks still missing its second half never comes
+void FinishDemux(HostPlayer* host)
+{
+    host->demuxDone = true;
+    CloseMovieFile(host);
+    if (host->audioState != AudioState::Silent)
+    {
+        SdlAudio::MoviePcmEnd();
+    }
+    host->audioBody.clear();
+    host->audioBody.shrink_to_fit();
+}
+
+// Takes apart every pack the bytes read so far hold whole: the video goes to the decoder, the selected sound to the mixer
+void DemuxAvailable(HostPlayer* host)
+{
+    if (host->demuxDone || host->demux == nullptr)
+    {
+        return;
+    }
+    const std::function<void(const HostMovie::VideoPacket&)> video = [host](const HostMovie::VideoPacket& packet)
+    { host->decoder.Feed(packet.data, packet.length); };
+    const std::function<void(const u8*, u32)> audio = [host](const u8* data, u32 length)
+    { TakeMovieAudio(host, data, length); };
+    while (true)
+    {
+        if (host->demux->Ended())
+        {
+            FinishDemux(host);
+            return;
+        }
+        if (!host->demux->Next(video, audio))
+        {
+            if (!host->demux->NeedsMore())
+            {
+                FinishDemux(host);
+            }
+            return;
+        }
+    }
+}
+
+#if defined(__EMSCRIPTEN__)
+// The page's chunk cache (web/shell.html), as stream.cpp uses it: a range copied out only when every chunk of it is held
+// (0 when one is not, -1 when the page reads its disc some other way), and a range the page fetches in the background
+EM_JS(s32, MovieCopyCached, (u32 offset, u32 size, void* destination), {
+    return Module.twinsanityCopyCached ? Module.twinsanityCopyCached(offset, size, destination) : -1;
+});
+
+EM_JS(void, MoviePrefetchRange, (u32 offset, u32 size), {
+    if (Module.twinsanityPrefetchRange) {
+        Module.twinsanityPrefetchRange(offset, size);
+    }
+});
+
+// How far past what has been read the page is asked to fetch ahead: a second or so of a retail PSS, a few of the page's chunks
+constexpr u32 PrefetchBytes = 0x180000;
+#endif
+
+// Reads the file's next piece and demuxes it. At the file's end (or a read that fails) the demuxer is told no more is
+// coming, which takes the last pack apart and ends the stream. False when nothing was read. On a page, a read is a blocking
+// request for each chunk the page does not hold: one that may not wait (the read-ahead) takes the piece only when the page
+// already holds it, and leaves it to the background fetch otherwise (false, with nothing read and the file still open)
+bool ReadPiece(HostPlayer* host, bool wait)
+{
+    if (host->descriptor < 0)
+    {
+        return false;
+    }
+    u32 want = host->fileSize - host->fileRead;
+    if (want > ReadPieceBytes)
+    {
+        want = ReadPieceBytes;
+    }
+    s32 got = -1;
+#if defined(__EMSCRIPTEN__)
+    u32 imageOffset = 0;
+    if (want != 0 && Platform::Files::ImageRange(host->descriptor, host->fileRead, want, &imageOffset))
+    {
+        const s32 copied = MovieCopyCached(imageOffset, want, host->piece.data());
+        if (copied == static_cast<s32>(want))
+        {
+            got = copied;
+        }
+        else if (copied == 0 && !wait)
+        {
+            return false;
+        }
+    }
+#else
+    (void)wait;
+#endif
+    if (got < 0)
+    {
+        got = want != 0 ? Platform::Files::ReadAt(host->descriptor, host->fileRead, host->piece.data(), static_cast<s32>(want))
+                        : 0;
+    }
+    if (got > 0)
+    {
+        host->fileRead += static_cast<u32>(got);
+        host->demux->Push(host->piece.data(), static_cast<u32>(got));
+    }
+    if (got <= 0 || host->fileRead >= host->fileSize)
+    {
+        CloseMovieFile(host);
+        host->demux->Finish();
+    }
+    DemuxAvailable(host);
+    return got > 0;
+}
+
+// Whether the stream read so far is less than the lead ahead of what plays: too few whole pictures waiting for the decoder,
+// or too little sound ahead of the device. The selected sound's header comes in the first packs of every retail PSS: it is
+// looked for through the head, and past that a channel the movie does not have (a language it was not made with) is no
+// reason to read on, or the whole file would be read ahead of a picture that never needed it
+bool BehindLead(HostPlayer* host, u32 pictures, u32 audioFrames)
+{
+    if (host->demuxDone)
+    {
+        return false;
+    }
+    if (host->decoder.PendingPictures() < pictures)
+    {
+        return true;
+    }
+    if (host->audioState == AudioState::Header)
+    {
+        return host->fileRead < OpenReadBytes;
+    }
+    return host->audioState == AudioState::Streaming && SdlAudio::MoviePcmAhead() < audioFrames;
+}
+
+// Reads on while behind the lead, a piece at a time, at most budget bytes. One that may not wait stops at the first piece the
+// page does not hold yet, having asked the page to fetch what comes next
+void ReadAhead(HostPlayer* host, u32 budget, u32 pictures, u32 audioFrames, bool wait)
+{
+#if defined(__EMSCRIPTEN__)
+    if (!wait && host->descriptor >= 0 && host->fileRead < host->fileSize)
+    {
+        u32 span = host->fileSize - host->fileRead;
+        if (span > PrefetchBytes)
+        {
+            span = PrefetchBytes;
+        }
+        u32 imageOffset = 0;
+        if (Platform::Files::ImageRange(host->descriptor, host->fileRead, span, &imageOffset))
+        {
+            MoviePrefetchRange(imageOffset, span);
+        }
+    }
+#endif
+    u32 spent = 0;
+    while (spent < budget && host->descriptor >= 0 && BehindLead(host, pictures, audioFrames))
+    {
+        if (!ReadPiece(host, wait))
+        {
+            return;
+        }
+        spent += ReadPieceBytes;
+    }
+}
+
 // The next display-order picture into staging; on stream end (or a short buffer) staging goes invalid and the
-// movie is finished
+// movie is finished. A decoder that wants bytes not read yet gets them now (the read-ahead fell behind)
 void DecodeNext(HostPlayer* host)
 {
     HostMovie::YuvFrame frame;
-    if (host->decoder.NextFrame(&frame) == 1)
+    while (true)
     {
-        host->staging = frame;
-        host->stagingValid = true;
-        return;
+        s32 got = host->decoder.NextFrame(&frame);
+        if (got == 1)
+        {
+            host->staging = frame;
+            host->stagingValid = true;
+            return;
+        }
+        if (got == 0 && !host->demuxDone && host->descriptor >= 0)
+        {
+            host->starved++;
+            ReadPiece(host, true);
+            continue;
+        }
+        break;
     }
     host->stagingValid = false;
     host->finished = true;
@@ -261,57 +959,6 @@ bool QueueDecoded(HostPlayer* host)
     host->queue[host->queued] = host->staging;
     host->queued++;
     return true;
-}
-
-// Hands the selected channel's sound to the mixer: parses its header (rate,
-// channels, interleave) and de-interleaves its body (blocks of interleave
-// bytes alternating left, right, like the music banks') into stereo frames.
-// Anything but 48 kHz stereo stays silent: every retail PSS is that.
-void PushMoviePcm(HostPlayer* host)
-{
-    SdlAudio::MoviePcmStop();
-    if (host->audioHeaderBytes < AudioHeaderBytes || host->audioBody.empty())
-    {
-        return;
-    }
-
-    auto field = [&](u32 at)
-    {
-        return static_cast<s32>(host->audioHeader[at]) | (static_cast<s32>(host->audioHeader[at + 1]) << 8) |
-               (static_cast<s32>(host->audioHeader[at + 2]) << 16) | (static_cast<s32>(host->audioHeader[at + 3]) << 24);
-    };
-    s32 rate = field(AudioHeaderRate);
-    s32 channels = field(AudioHeaderChannels);
-    s32 interleave = field(AudioHeaderInterleave);
-    if (rate != MoviePcmRate || channels != MoviePcmChannels || interleave <= 0)
-    {
-        return;
-    }
-
-    u32 blockSamples = static_cast<u32>(interleave) / 2;
-    u32 blocks = static_cast<u32>(host->audioBody.size()) / static_cast<u32>(interleave);
-    if (blocks < MoviePcmChannels)
-    {
-        return;
-    }
-
-    const auto* raw = reinterpret_cast<const s16*>(host->audioBody.data());
-    std::vector<s16> stereo(static_cast<size_t>(blocks) / MoviePcmChannels * blockSamples * MoviePcmChannels);
-    size_t outIndex = 0;
-    for (u32 pair = 0; pair + 1 < blocks; pair += 2)
-    {
-        const s16* leftBlock = raw + static_cast<size_t>(pair) * blockSamples;
-        const s16* rightBlock = raw + static_cast<size_t>(pair + 1) * blockSamples;
-        for (u32 sample = 0; sample < blockSamples; sample++)
-        {
-            stereo[outIndex++] = leftBlock[sample];
-            stereo[outIndex++] = rightBlock[sample];
-        }
-    }
-    if (!stereo.empty())
-    {
-        SdlAudio::MoviePcmOpen(static_cast<u32>(stereo.size()) / MoviePcmChannels, stereo.data());
-    }
 }
 }
 
@@ -337,6 +984,7 @@ bool Platform::Movie::Open(Player* player, const char* file, u32 audioChannel, s
     {
         Close(player);
     }
+    const std::chrono::steady_clock::time_point opening = std::chrono::steady_clock::now();
     std::string path = HostMoviePath(file);
     s32 descriptor = Platform::Files::Open(path.c_str(), Platform::Files::OpenRead);
     if (descriptor < 0)
@@ -350,81 +998,38 @@ bool Platform::Movie::Open(Player* player, const char* file, u32 audioChannel, s
         Platform::Files::Close(descriptor);
         return false;
     }
-    host->fileBytes.assign(static_cast<size_t>(size), 0);
-    size_t done = 0;
-    while (done < host->fileBytes.size())
-    {
-        s32 want = static_cast<s32>(host->fileBytes.size() - done);
-        if (want > 0x10000)
-        {
-            want = 0x10000;
-        }
-        s32 got = Platform::Files::Read(descriptor, host->fileBytes.data() + done, want);
-        if (got <= 0)
-        {
-            break;
-        }
-        done += static_cast<size_t>(got);
-    }
-    Platform::Files::Close(descriptor);
-    if (done != host->fileBytes.size())
-    {
-        host->fileBytes.clear();
-        return false;
-    }
+    // The file stays open while the movie plays: only its head is read here, the rest as it plays (Step)
+    host->descriptor = descriptor;
+    host->fileSize = static_cast<u32>(size);
+    host->fileRead = 0;
+    host->piece.resize(ReadPieceBytes);
     host->audioChannel = audioChannel;
     host->audioBytes = 0;
     host->audioProbeLength = 0;
     host->audioHeaderBytes = 0;
+    host->audioState = AudioState::Header;
+    host->audioInterleave = 0;
     host->audioBody.clear();
+    host->starved = 0;
+    host->worstReadAhead = {};
     host->decoder = HostMovie::Decoder();
-    host->demux.reset(
-        new HostMovie::Demux(host->fileBytes.data(), static_cast<u32>(host->fileBytes.size())));
+    host->demux.reset(new HostMovie::Demux());
+    host->demuxDone = false;
     // Retail's channel: the game's audioChannel picks the PCM sub-stream (one
     // per language, FF A0 00 channel), 0 when the movie has one language
     host->demux->SelectAudioChannel(audioChannel);
-    // The selected channel's stream: its 0x28 header (SShd then SSbd, like
-    // retail's MovieAudioHeader) then its body. The header can span packets,
-    // so it accumulates aside until complete, the body after it.
-    while (!host->demux->Ended())
+    // The movie's sound starts empty and fills as the file is read
+    SdlAudio::MoviePcmStop();
+    SdlAudio::MoviePcmOpen();
+    if (!ReadPiece(host, true))
     {
-        auto video = [&](const HostMovie::VideoPacket& packet)
-        {
-            host->decoder.Feed(packet.data, packet.length);
-        };
-        auto audio = [&](const u8* data, u32 length)
-        {
-            host->audioBytes += length;
-            u32 take = length;
-            if (take > AudioProbeBytes - host->audioProbeLength)
-            {
-                take = AudioProbeBytes - host->audioProbeLength;
-            }
-            if (take != 0)
-            {
-                std::memcpy(host->audioProbe + host->audioProbeLength, data, take);
-                host->audioProbeLength += take;
-            }
-            u32 headerMissing = AudioHeaderBytes > host->audioHeaderBytes ? AudioHeaderBytes - host->audioHeaderBytes : 0;
-            if (headerMissing != 0)
-            {
-                u32 headerTake = length < headerMissing ? length : headerMissing;
-                std::memcpy(host->audioHeader + host->audioHeaderBytes, data, headerTake);
-                host->audioHeaderBytes += headerTake;
-                data += headerTake;
-                length -= headerTake;
-            }
-            if (length != 0)
-            {
-                host->audioBody.insert(host->audioBody.end(), data, data + length);
-            }
-        };
-        if (!host->demux->Next(video, audio))
-        {
-            break;
-        }
+        CloseMovieFile(host);
+        host->demux.reset();
+        SdlAudio::MoviePcmStop();
+        return false;
     }
-    PushMoviePcm(host);
+    // The head: enough for the first pictures and the first of the sound, within its cap
+    ReadAhead(host, OpenReadBytes - ReadPieceBytes, OpenLeadPictures, OpenLeadAudioFrames, true);
     // Retail's two-picture prime: the first waits, the second stages
     host->stagingValid = false;
     host->queued = 0;
@@ -436,8 +1041,10 @@ bool Platform::Movie::Open(Player* player, const char* file, u32 audioChannel, s
     QueueDecoded(host);
     DecodeNext(host);
     host->opened = true;
-    std::fprintf(stderr, "movie: %s, %u bytes, %u frames a second\n", path.c_str(), static_cast<u32>(host->fileBytes.size()),
-                 host->decoder.FrameRateCode());
+    const double openMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opening).count();
+    std::fprintf(stderr, "movie: %s, %u bytes (%u read to start, in %.1f ms), frame rate code %u\n", path.c_str(),
+                 host->fileSize, host->fileRead, openMs, host->decoder.FrameRateCode());
     return true;
 }
 
@@ -454,6 +1061,14 @@ bool Platform::Movie::Step(Player* player)
     if (!host->opened || host->finished)
     {
         return false;
+    }
+    // The stream read on, as far as the lead and the budget go, before the next picture is decoded from it
+    const std::chrono::steady_clock::time_point reading = std::chrono::steady_clock::now();
+    ReadAhead(host, StepReadBytes, LeadPictures, LeadAudioFrames, false);
+    const std::chrono::steady_clock::duration readTime = std::chrono::steady_clock::now() - reading;
+    if (readTime > host->worstReadAhead)
+    {
+        host->worstReadAhead = readTime;
     }
     if (QueueDecoded(host))
     {
@@ -544,13 +1159,26 @@ void Platform::Movie::QueuePicture(Player* player)
         host->queue[0] = host->queue[1];
     }
     host->queued--;
-    ConvertYuvToRgba(host->current, &host->rgba);
+    host->rgbaCurrent = false;
     host->checksumDirty = true;
     host->presented++;
+    // Headless (no bgfx), nothing is converted at all: the checksum converts on demand
     if (!GpuReady() || host->current.width == 0 || host->current.height == 0)
     {
         return;
     }
+    const std::chrono::steady_clock::time_point queueing = std::chrono::steady_clock::now();
+    PollGpuCheck();
+    if (ConvertOnGpu(host))
+    {
+        StartGpuCheck(host);
+        host->queueTime += std::chrono::steady_clock::now() - queueing;
+        host->queueCount++;
+        return;
+    }
+    // The CPU path: converted here and uploaded at 4 bytes a pixel
+    host->gpuPicture = false;
+    ConvertCurrentOnCpu(host);
     if (!bgfx::isValid(host->texture) || host->textureWidth != host->current.width ||
         host->textureHeight != host->current.height)
     {
@@ -572,13 +1200,17 @@ void Platform::Movie::QueuePicture(Player* player)
         bgfx::updateTexture2D(host->texture, 0, 0, 0, 0, static_cast<u16>(host->current.width),
                               static_cast<u16>(host->current.height), memory, pitch);
     }
+    host->queueTime += std::chrono::steady_clock::now() - queueing;
+    host->queueCount++;
 }
 
 void Platform::Movie::Draw(Player* player, const Area& area, s32 width, s32 height, u32 skippedRows)
 {
     HostPlayer* host = AsHost(player);
     // Nothing until two pictures decoded since Open, nothing without a queued picture or a display
-    if (host->frames < 2 || !host->hasCurrent || !GpuReady() || !bgfx::isValid(host->texture))
+    // The picture on screen: the GPU pass's target, or the CPU path's upload
+    const bgfx::TextureHandle picture = host->gpuPicture ? host->convertedTexture : host->texture;
+    if (host->frames < 2 || !host->hasCurrent || !GpuReady() || !bgfx::isValid(picture))
     {
         return;
     }
@@ -625,7 +1257,7 @@ void Platform::Movie::Draw(Player* player, const Area& area, s32 width, s32 heig
     bgfx::setViewClear(MovieView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
     bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_BLEND_ALPHA |
                    BGFX_STATE_PT_TRISTRIP);
-    bgfx::setTexture(0, Platform::Graphics::HostDraw2DSampler(), host->texture);
+    bgfx::setTexture(0, Platform::Graphics::HostDraw2DSampler(), picture);
     bgfx::setVertexBuffer(0, &buffer);
     bgfx::submit(MovieView, Platform::Graphics::HostDraw2DProgram());
 }
@@ -635,19 +1267,44 @@ void Platform::Movie::Close(Player* player)
     SdlAudio::MoviePcmStop();
     HostPlayer* host = AsHost(player);
     DropTexture(host);
+    DropConverted(host);
+    // A readback still in flight is let go with the movie (its buffer with it, never freed under the renderer)
+    if (g_gpuCheck.pending)
+    {
+        EndGpuCheck(true);
+    }
+    if (host->opened)
+    {
+        std::fprintf(stderr,
+                     "movie: closed, %u of %u bytes read, longest read-ahead in a step %.2f ms, ran dry %u times, "
+                     "%u pictures queued in %.2f ms (%.3f ms each)\n",
+                     host->fileRead, host->fileSize,
+                     std::chrono::duration<double, std::milli>(host->worstReadAhead).count(), host->starved,
+                     host->queueCount, std::chrono::duration<double, std::milli>(host->queueTime).count(),
+                     host->queueCount != 0
+                         ? std::chrono::duration<double, std::milli>(host->queueTime).count() / host->queueCount
+                         : 0.0);
+    }
+    host->queueTime = {};
+    host->queueCount = 0;
+    CloseMovieFile(host);
     host->demux.reset();
-    host->fileBytes.clear();
-    host->fileBytes.shrink_to_fit();
+    host->demuxDone = false;
+    host->piece.clear();
+    host->piece.shrink_to_fit();
+    // The decoder's stream and pictures go too (it is made anew at the next Open)
+    host->decoder = HostMovie::Decoder();
     host->audioBody.clear();
     host->audioBody.shrink_to_fit();
+    host->stereo.clear();
+    host->stereo.shrink_to_fit();
     host->audioHeaderBytes = 0;
-    if (host->checksumDirty)
-    {
-        host->lastChecksum = Fnv1a(host->rgba.data(), static_cast<u32>(host->rgba.size()));
-        host->checksumDirty = false;
-    }
+    host->audioState = AudioState::Header;
+    // The checksum stays lazy past Close: the last picture (current, kept until the next Open's) is converted only if
+    // HostMovieDebug_LastChecksum asks
     host->rgba.clear();
     host->rgba.shrink_to_fit();
+    host->rgbaCurrent = false;
     host->opened = false;
     host->finished = false;
     host->stagingValid = false;
@@ -661,6 +1318,8 @@ u32 HostMovieDebug_LastChecksum(const Platform::Movie::Player* player)
     HostPlayer* host = AsHost(const_cast<Platform::Movie::Player*>(player));
     if (host->checksumDirty)
     {
+        // The CPU conversion is made here only, for the GPU path's pictures: the hash is over the same bytes either way
+        ConvertCurrentOnCpu(host);
         host->lastChecksum = Fnv1a(host->rgba.data(), static_cast<u32>(host->rgba.size()));
         host->checksumDirty = false;
     }

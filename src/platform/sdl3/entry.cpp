@@ -124,10 +124,18 @@ int main(int argc, char** argv)
             continue;
         }
         // The overdraw map (draws_host.h): the picture's 3D geometry drawn as layers of grey instead of shaded, so what the
-        // frame spends its fill on is where it is bright. On every host build, the web's included
-        if (std::strcmp(argv[index], "--overdraw") == 0)
+        // frame spends its fill on is where it is bright. On every host build, the web's included. `--overdraw=all` counts the
+        // triangles hidden behind opaque geometry too (draws_host.h HostSetOverdraw)
+        if (std::strcmp(argv[index], "--overdraw") == 0 || std::strcmp(argv[index], "--overdraw=all") == 0)
         {
-            Platform::Graphics::HostSetOverdraw(true);
+            Platform::Graphics::HostSetOverdraw(true, std::strcmp(argv[index], "--overdraw=all") == 0);
+            continue;
+        }
+        // Measures how many of the frame's 3D submits end up fully hidden, with occlusion queries, and prints it once a second
+        // (draws_host.h HostSetOcclusionStats); the picture is unchanged
+        if (std::strcmp(argv[index], "--occlusion-stats") == 0)
+        {
+            Platform::Graphics::HostSetOcclusionStats(true);
             continue;
         }
         // The flag turns on the line graphics.cpp prints once a second (the same one TWINSANITY_FRAME_LOG does), so a run

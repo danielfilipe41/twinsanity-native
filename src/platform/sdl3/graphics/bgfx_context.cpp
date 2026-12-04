@@ -208,7 +208,8 @@ bool g_initialized = false;
 // Sets the frame's view order. Views 0..27 are the retail buckets in their own order; the host's own passes are
 // placed where the retail pass they stand in for draws: the scene fog (32), the shadow volumes' offscreen depth (33),
 // the coverage pass (25) just before the resolve it feeds, and the screen effects' readback blit (34). The antialiasing
-// passes (35..37) follow the composite at 31, which is the frame they clean up.
+// passes (35..37) follow the composite at 31, which is the frame they clean up. The movie's YUV-to-RGB pass (38) and its
+// debug readback blit (39, TWINSANITY_MOVIE_GPU_CHECK) come just before the Movies bucket that draws the converted picture.
 void OrderViews()
 {
     static constexpr bgfx::ViewId Order[] = {
@@ -216,7 +217,7 @@ void OrderViews()
         5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
         33, 25, 21,
         22, 23, 24,
-        26, 27,
+        26, 38, 39, 27,
         34, 28, 30, 31, 35, 36, 37, 29,
     };
     static bool ordered = false;

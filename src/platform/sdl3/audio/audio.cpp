@@ -64,6 +64,8 @@ constexpr s32 MovieVolumeShift = 12;
 struct MoviePcm
 {
     bool playing = false;
+    // Whether every frame is in (MoviePcmEnd): until then the frames are still being appended as the movie is read
+    bool complete = true;
     std::vector<s16> frames;
     u32 position = 0;
     s32 volume = 0;
@@ -75,7 +77,7 @@ MoviePcm g_MoviePcm;
 // The movie's frames added to the module's, both held to the range as the DAC does
 void MixMoviePcm(s16* stereo, u32 frames)
 {
-    if (!g_MoviePcm.playing || g_MoviePcm.frames.empty())
+    if (!g_MoviePcm.playing || (g_MoviePcm.frames.empty() && g_MoviePcm.complete))
     {
         return;
     }
@@ -91,6 +93,13 @@ void MixMoviePcm(s16* stereo, u32 frames)
         u32 at = g_MoviePcm.position * 2;
         if (at + 1 >= g_MoviePcm.frames.size())
         {
+            if (!g_MoviePcm.complete)
+            {
+                // The movie's file has not been read this far yet: silence, counted, so what is appended next still lands
+                // on its own time
+                g_MoviePcm.position++;
+                continue;
+            }
             // Its sound is over: the movie's sound runs its length and does not start again
             g_MoviePcm.targetVolume = 0;
             return;
@@ -171,22 +180,53 @@ bool StartAudio()
 }
 }
 
-void SdlAudio::MoviePcmOpen(u32 frames, const s16* stereo)
+void SdlAudio::MoviePcmOpen()
 {
     LockAudio();
     g_MoviePcm = MoviePcm();
-    if (frames != 0 && stereo != nullptr)
+    g_MoviePcm.complete = false;
+    UnlockAudio();
+}
+
+void SdlAudio::MoviePcmReserve(u32 frames)
+{
+    LockAudio();
+    g_MoviePcm.frames.reserve(static_cast<size_t>(frames) * 2);
+    UnlockAudio();
+}
+
+void SdlAudio::MoviePcmAppend(u32 frames, const s16* stereo)
+{
+    if (frames == 0 || stereo == nullptr)
     {
-        g_MoviePcm.frames.assign(stereo, stereo + static_cast<size_t>(frames) * 2);
+        return;
     }
 
+    LockAudio();
+    g_MoviePcm.frames.insert(g_MoviePcm.frames.end(), stereo, stereo + static_cast<size_t>(frames) * 2);
     UnlockAudio();
+}
+
+void SdlAudio::MoviePcmEnd()
+{
+    LockAudio();
+    g_MoviePcm.complete = true;
+    UnlockAudio();
+}
+
+u32 SdlAudio::MoviePcmAhead()
+{
+    LockAudio();
+    const u32 appended = static_cast<u32>(g_MoviePcm.frames.size() / 2);
+    const u32 ahead = appended > g_MoviePcm.position ? appended - g_MoviePcm.position : 0;
+    UnlockAudio();
+    return ahead;
 }
 
 void SdlAudio::MoviePcmStart(f32 volume)
 {
     LockAudio();
-    g_MoviePcm.playing = !g_MoviePcm.frames.empty();
+    g_MoviePcm.playing = !g_MoviePcm.frames.empty() || !g_MoviePcm.complete;
     g_MoviePcm.position = 0;
     s32 scaled = static_cast<s32>(volume * (1 << MovieVolumeShift));
     g_MoviePcm.volume = scaled < 0 ? 0 : scaled;
@@ -200,6 +240,7 @@ void SdlAudio::MoviePcmStop()
     // the previous soundtrack (the retail audio init zeroes the IOP ring size and flags for any mode other than 48 kHz stereo)
     LockAudio();
     g_MoviePcm.playing = false;
+    g_MoviePcm.complete = true;
     g_MoviePcm.frames.clear();
     g_MoviePcm.frames.shrink_to_fit();
     g_MoviePcm.position = 0;

@@ -336,13 +336,26 @@ const HostDrawCounters& HostDrawCounts();
 // One 2D submit made (the draw2d's two submitters call it as they hand their quads to bgfx)
 void HostCountDraw2D();
 
-// Draws the frame's 3D geometry as an overdraw map: every triangle reaches the colour buffer and adds one step of grey (a
-// sixteenth of white, so sixteen layers are white), with the depth test off so nothing hides anything. What a pixel shows is
-// how many times the frame shaded it -- the fill a slow picture spends, a bright patch being a place drawn many times over.
-// The binds, the vertex shaders, the skinning and the instancing are the frame's own, so the map's triangles are exactly the
-// picture's. `--overdraw` on a host build, `?overdraw` on the web page
-void HostSetOverdraw(bool on);
+// Draws the frame's 3D geometry as an overdraw map: every triangle that reaches the colour buffer adds one step of grey (a
+// sixteenth of white, so sixteen layers are white). What a pixel shows is how many times the frame shaded it -- the fill a
+// slow picture spends, a bright patch being a place drawn many times over. Two modes: shaded (the default) keeps each draw's
+// own depth test and depth write, so fragments the frame rejects behind opaque geometry are rejected here too and the map shows
+// only fragments actually shaded; all turns the depth test off, so nothing hides anything and every triangle counts, hidden
+// ones included. The binds, the vertex shaders, the skinning and the instancing are the frame's own, so the map's triangles are
+// exactly the picture's. `--overdraw` (shaded) or `--overdraw=all` on a host build, `?overdraw` (shaded) or `?overdraw=all` on
+// the web page
+void HostSetOverdraw(bool on, bool all = false);
 bool HostOverdraw();
+
+// A measurement of how much of the frame's 3D submits end up with no visible pixel (`--occlusion-stats`), to say whether culling
+// them would pay. Each rigid group (an instanced submit) and skinned draw carries a bgfx occlusion query through its normal submit,
+// so the picture is unchanged; the answer comes a few frames later and HostOcclusionPoll (once a frame) collects it. The pool is
+// smaller than a busy frame, so the queried submits rotate across frames and the line reports the coverage. Off costs nothing
+void HostSetOcclusionStats(bool on);
+bool HostOcclusionStats();
+void HostOcclusionPoll();
+// The measurement's line since the last one, for the once-a-second log; false when the mode is off
+bool HostOcclusionLine(char* out, size_t size);
 
 // The rigid draws held for the next one are handed to bgfx: the draws between them that are not rigid (the skin and screen model
 // paths, the frame's end) call this first, so the submission order stays the order the draws came in

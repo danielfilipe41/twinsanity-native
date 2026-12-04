@@ -66,6 +66,9 @@ SHADER_OF = {
     "fs_smaa_edge": "scenecomposite_varying.def.sc",
     "fs_smaa_weights": "scenecomposite_varying.def.sc",
     "fs_smaa_blend": "scenecomposite_varying.def.sc",
+    # The movie picture's YUV-to-RGB pass (movie/movie.cpp): the decoder's planes to the RGBA picture its draw samples
+    "vs_movieyuv": "movieyuv_varying.def.sc",
+    "fs_movieyuv": "movieyuv_varying.def.sc",
 }
 TYPE_OF = {"vs_": "vertex", "fs_": "fragment"}
 # (header name suffix, bin2c array suffix, shaderc profile) per platform, alongside the bgfx renderers that platform

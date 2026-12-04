@@ -906,10 +906,12 @@
         if (/[?&]stats\b/.test(location.search)) {
           args.push('--frame-log');
         }
-        // ?overdraw draws the 3D geometry as an overdraw map -- a layer a sixteenth of white, depth off -- instead of shaded, so
-        // a bright patch on the screen is a place the frame drew many times over (draws_host.h HostSetOverdraw)
-        if (/[?&]overdraw\b/.test(location.search)) {
-          args.push('--overdraw');
+        // ?overdraw draws the 3D geometry as an overdraw map -- a layer a sixteenth of white, depth test kept so hidden fragments
+        // are not counted -- instead of shaded, so a bright patch on the screen is a place the frame drew many times over.
+        // ?overdraw=all turns the depth test off and counts hidden triangles too (draws_host.h HostSetOverdraw)
+        var overdraw = /[?&]overdraw(?:=(\w+))?\b/.exec(location.search);
+        if (overdraw) {
+          args.push(overdraw[1] === 'all' ? '--overdraw=all' : '--overdraw');
         }
         // ?renderer=webgpu (or webgl) starts the run on the renderer it names: the page is the one host with no environment
         // to set a variable in, so the name goes in as an argument (entry.cpp), and a build carrying both renderers asks
@@ -1335,6 +1337,23 @@
 
       Module.twinsanityCopyCached = copyRange;
       Module.twinsanityReadInto = startRead;
+
+      // The movie player's read-ahead (src/platform/sdl3/movie/movie.cpp ReadAhead): the chunks of the range a movie reads next,
+      // fetched in the background so its reads find them held (twinsanityCopyCached) instead of blocking a frame on a request.
+      // A movie's file is read straight through, a second or so ahead of the picture, so these are chunks it does take. A
+      // chunk already held or on its way is left as it is
+      Module.twinsanityPrefetchRange = function (offset, length) {
+        if (length <= 0) {
+          return;
+        }
+        var first = Math.floor(offset / chunkSize);
+        var last = Math.floor((offset + length - 1) / chunkSize);
+        for (var index = first; index <= last && index * chunkSize < size; index++) {
+          if (!chunks.has(index) && !pendingChunks[index]) {
+            loadChunk(index).then(null, function () {});
+          }
+        }
+      };
 
       // The stat every node answers with: the image's size for the file, and no timestamps to speak of
       function statOf(node, fileSize) {
