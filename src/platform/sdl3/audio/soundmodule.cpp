@@ -265,7 +265,7 @@ void SdlAudio::Spu2::SoundModule::Mix(s16* stereo, u32 frames)
 {
     // TEMPORARY probe (TWINSANITY_TEST_AUDIO=2): a second's worth of the mix, once a second - what is sounding, what is held, and
     // how loud the mix actually came out, which is what tells a silence the game asked for from one it did not
-    const u64 probeNow = AudioProbeMs();
+    const u64 probeNow = AudioProbe() ? AudioProbeMs() : 0;
     static u64 probeNext = 0;
     static s32 probePeak = 0;
     static u32 probeVoices = 0;
@@ -286,6 +286,7 @@ void SdlAudio::Spu2::SoundModule::Mix(s16* stereo, u32 frames)
         stereo[frame * 2] = static_cast<s16>(left);
         stereo[frame * 2 + 1] = static_cast<s16>(right);
     }
+    m_mixedFrames += frames;
 
     // The voices' key status once a mix rather than once a sample: what it reads (whether a voice is sounding, where it is
     // reading) only moves at the processor's block boundary, 28 samples, so a chunk of 1024 sees every change it would see
@@ -659,7 +660,7 @@ void SdlAudio::Spu2::SoundModule::HoldSilent(bool held, const s32* musicGroups, 
             // Only the game's own voices are held at nothing: a stream is a music player's track, and a track held is a track the
             // player loses while its player believes it is still playing
             m_tail[voice] = m_channels[voice].state != ChannelState::Off && !loud;
-            m_tailUntil[voice] = m_tail[voice] ? AudioProbeMs() + TailHoldMs : 0;
+            m_tailUntil[voice] = m_tail[voice] ? MixedMs() + TailHoldMs : 0;
         }
     }
 
@@ -902,7 +903,7 @@ void SdlAudio::Spu2::SoundModule::TrackChannels()
         Channel& channel = m_channels[voice];
         // A voice the silence left behind: nothing of it is heard until it ends, however the game sets its volume. A stream's
         // channel state stays Off for as long as it plays, so only a voice that is on for neither the game nor a stream is done
-        if (m_tail[voice] && AudioProbeMs() >= m_tailUntil[voice])
+        if (m_tail[voice] && MixedMs() >= m_tailUntil[voice])
         {
             // Held long enough: a line has finished by now, and a track that loops would otherwise never be heard again
             m_tail[voice] = false;

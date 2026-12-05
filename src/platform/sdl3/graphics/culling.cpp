@@ -126,6 +126,28 @@ Vector4 Through(const Matrix4x4* matrix, const Vector4* vector, f32 w)
     return through;
 }
 
+// A box's eight corners through a matrix, the corner order the loops below always used (bit 0 x, bit 1 y, bit 2 z, set = max), each
+// corner's lane the same ((x * row0 + y * row1) + z * row2) + 1 * row3 sum Through makes. The x, y and z products are the same for
+// every corner sharing that coordinate, so each is made once (6 row products rather than 24); the w weight 1.0f times a row is the
+// row, exactly
+void BoxCornersThrough(const Matrix4x4* matrix, const Vector4& min, const Vector4& max, Vector4* out)
+{
+    for (u32 lane = 0; lane < 4; lane++)
+    {
+        const f32 r0 = matrix->m[0][lane];
+        const f32 r1 = matrix->m[1][lane];
+        const f32 r2 = matrix->m[2][lane];
+        const f32 r3 = matrix->m[3][lane];
+        const f32 x[2] = {r0 * min.x, r0 * max.x};
+        const f32 y[2] = {r1 * min.y, r1 * max.y};
+        const f32 z[2] = {r2 * min.z, r2 * max.z};
+        for (u32 corner = 0; corner < 8; corner++)
+        {
+            (&out[corner].x)[lane] = ((x[corner & 1] + y[(corner >> 1) & 1]) + z[(corner >> 2) & 1]) + r3;
+        }
+    }
+}
+
 // Three rows weighed by a vector's x, y and z, added up as VU0's accumulator does: (x · first + y · second) + z · third
 Vector4 Weighed(const Vector4* rows, const Vector4& by)
 {
@@ -494,15 +516,11 @@ void CullTestBox(const Vector4* corners)
     {
         u32 any = 0;
         u32 every = 0x3F;
+        Vector4 through[8];
+        BoxCornersThrough(&g_LinkToClip, corners[0], corners[1], through);
         for (u32 corner = 0; corner < 8; corner++)
         {
-            Vector4 point = corners[0];
-            for (u32 axis = 0; axis < 3; axis++)
-            {
-                (&point.x)[axis] = (corner >> axis) % 2 != 0 ? (&corners[1].x)[axis] : (&corners[0].x)[axis];
-            }
-
-            u32 judgment = Judge(Through(&g_LinkToClip, &point, 1.0f));
+            u32 judgment = Judge(through[corner]);
             any |= judgment;
             every &= judgment;
         }
@@ -528,15 +546,11 @@ void CullTestBoxAt(const Box* box, const Matrix4x4* model)
 
     u32 any = 0;
     u32 every = 0x3F;
+    Vector4 through[8];
+    BoxCornersThrough(&g_Clip, box->min, box->max, through);
     for (u32 corner = 0; corner < 8; corner++)
     {
-        Vector4 point = box->min;
-        for (u32 axis = 0; axis < 3; axis++)
-        {
-            (&point.x)[axis] = (corner >> axis) % 2 != 0 ? (&box->max.x)[axis] : (&box->min.x)[axis];
-        }
-
-        u32 judgment = Judge(Through(&g_Clip, &point, 1.0f));
+        u32 judgment = Judge(through[corner]);
         any |= judgment;
         every &= judgment;
     }

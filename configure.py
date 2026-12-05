@@ -286,6 +286,11 @@ WEB_CXXFLAGS = ["-O3", "-std=gnu++26", "-fno-exceptions", "-fno-rtti", "-fno-thr
                 # wasm SIMD128: the game's vector and colour loops are the arithmetic that carries the load (asset parsing,
                 # texture converts, the renderer's transforms), and the browser has had it as a baseline feature for years
                 "-msimd128",
+                # Wasm atomics and bulk memory in every object: the threaded page (game-mt, below) links the same objects
+                # into shared memory, which wasm-ld only allows when every one of them carries both. Without -pthread, so
+                # nothing compiles differently for it (no __EMSCRIPTEN_PTHREADS__), and the other two links stay as they were.
+                # bgfx, bx and bimg have to be built with both as well (BUILD_WEB.md, .github/workflows/pages.yml)
+                "-matomics", "-mbulk-memory",
                 "-fno-strict-aliasing", "-ffunction-sections", "-ffp-contract=off", "-fno-delete-null-pointer-checks",
                 "-Wall", "-Wno-invalid-offsetof", "-Iinclude", "-Iinclude/host",
                 "-Ithird_party/miniz",
@@ -455,10 +460,6 @@ def main_web():
         f"ldflags = {command(WEB_CXXFLAGS + ['-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=4GB', '-sSTACK_SIZE=1048576',
                                           '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2', '-sOFFSCREEN_FRAMEBUFFER=1',
                                           '--use-port=emdawnwebgpu', '-sGL_ENABLE_GET_PROC_ADDRESS',
-                                          # Retail code calls some routines through pointers whose declared
-                                          # prototypes differ between files, and wasm's typed indirect calls reject
-                                          # the mismatch where the x86 builds silently tolerate it
-                                          '-sEMULATE_FUNCTION_POINTER_CASTS=1',
                                           # Function names stay out of the module (--profiling-funcs adds a few hundred
                                           # kilobytes) unless PROFILE=1 asks for them. --emit-symbol-map writes
                                           # game.js.symbols beside the page instead: it maps the "wasm-function[3286]" in a
@@ -468,9 +469,26 @@ def main_web():
                                           # first seconds do not pay for a run of memory.grow; ALLOW_MEMORY_GROWTH covers the rest
                                           '-sINITIAL_MEMORY=256MB',
                                           '-sINVOKE_RUN=0', '-sFORCE_FILESYSTEM=1', '-lidbfs.js',
-                                          '-sEXPORTED_RUNTIME_METHODS=callMain,FS,IDBFS,HEAPU8', '--shell-file', 'web/shell.html'] +
+                                          '-sEXPORTED_RUNTIME_METHODS=callMain,FS,IDBFS,HEAPU8',
+                                          # The disc's reads and the frame's entry, which the two links below answer
+                                          # differently (synchronous, or suspending under JSPI)
+                                          '--js-library', 'web/disc_library.js'] +
                                 (['--profiling-funcs'] if PROFILE else []) +
                                 web_bgfx_flags())}",
+        # The page (game.html, game.js): every browser runs it, its disc reads synchronous requests on the page's thread
+        "ldflags_page = $ldflags --shell-file web/shell.html",
+        # The JSPI build (game-jspi.js), linked from the same objects: JS Promise Integration is a link-time wrapping of the
+        # module's imports and exports, so a disc read the page does not hold suspends the wasm stack (twinsanity_disc_read,
+        # __async in web/disc_library.js) and the browser goes on instead of blocking on the request. main (by default) and
+        # a frame's step (HostWebStepAsync, main.cpp) are the promising exports every such read is reached from. The page
+        # (web/shell.html) loads it where WebAssembly.Suspending exists and game.js elsewhere (Safari)
+        f"ldflags_jspi = $ldflags {command(['-sJSPI', '-sJSPI_EXPORTS=HostWebStepAsync'])}",
+        # The threaded page (game-mt.js), for a cross-origin isolated page (web/coi-sw.js makes GitHub Pages one): the JSPI
+        # build's link over shared memory, with the browser's audio worklet thread mixing the sound (web/audio_worklet.cpp)
+        # instead of SDL's callback on the page's own thread. -pthread is the link's only: it brings SDL3's threaded port
+        # and the threaded libc, which the worklet needs; the game starts no thread of its own. Shared memory has to name
+        # its most, and 2 GB is what a phone's browser reserves without refusing
+        f"ldflags_mt = $ldflags_jspi {command(['-pthread', '-sAUDIO_WORKLET=1', '-sWASM_WORKERS=1', '-sMAXIMUM_MEMORY=2GB', '-Wno-pthreads-mem-growth'])}",
         "",
         "rule cxx",
         "  command = $cxx $cxxflags -MMD -MF $out.d -c -o $out $in",
@@ -481,11 +499,21 @@ def main_web():
         "  command = $cxx -c -o $out $in",
         "  description = ASM $in",
         "rule link",
-        "  command = $cxx -o $out $in $ldflags",
+        "  command = $cxx -o $out $in $ldflags_page",
         "  description = LINK $out",
+        "rule link_jspi",
+        "  command = $cxx -o $out $in $ldflags_jspi",
+        "  description = LINK $out (JSPI)",
+        "rule link_mt",
+        "  command = $cxx -o $out $in $ldflags_mt",
+        "  description = LINK $out (threaded)",
         "rule copy",
         "  command = cp $in $out",
         "  description = COPY $out",
+        # Each retail function's wasm signature, read from the objects themselves, for CallVirtual's check (include/wasmcall.h)
+        "rule wasmsigs",
+        f"  command = {quote(sys.executable)} tools/wasm_signatures.py $out build/host/runtime/retail_code_table.cpp $in",
+        "  description = SIGNATURES $out",
         "rule configure",
         # The flags this build was configured with, so ninja's own re-run of the generator (when this script is newer than
         # build.ninja) writes the same build again instead of quietly dropping them
@@ -510,7 +538,8 @@ def main_web():
     if RUNTIME_DATA:
         subprocess.run([sys.executable, "tools/retail_map.py", "--emit", "build/host/runtime"], check=True)
         # The image's symbols in the wasm dialect (retail_data_symbols_wasm.s): .data, sized, the same aliases
-        data_objects = ["build/web/runtime/retail_code_table.cpp.o", "build/web/runtime/retail_data_symbols.o"]
+        data_objects = ["build/web/runtime/retail_code_table.cpp.o", "build/web/runtime/retail_data_symbols.o",
+                        "build/web/runtime/retail_signatures.cpp.o"]
     src_objects = []
     compile_commands = []
     for path in src:
@@ -523,16 +552,33 @@ def main_web():
     if RUNTIME_DATA:
         lines += [
             "build build/web/runtime/retail_code_table.cpp.o: cxx build/host/runtime/retail_code_table.cpp",
+            # The signatures of the functions the objects define, written from the objects (so never a link behind them)
+            f"build build/web/runtime/retail_signatures.cpp: wasmsigs {' '.join(src_objects)} "
+            "build/web/runtime/retail_code_table.cpp.o | tools/wasm_signatures.py",
+            "build build/web/runtime/retail_signatures.cpp.o: cxx build/web/runtime/retail_signatures.cpp",
             "build build/web/runtime/retail_data_symbols.o: asmhost build/host/runtime/retail_data_symbols_wasm.s |"
             " tools/retail_map.py",
             f"build data: phony {' '.join(data_objects)}",
             # The page's build: every TU, the data's symbols and the code table, bgfx for wasm and SDL3's port
-            f"build build/web/game.html: link {' '.join(src_objects + data_objects)}",
+            # Their implicit inputs carry the bgfx archives themselves (with_archive_inputs passes over an edge that has some)
+            f"build build/web/game.html: link {' '.join(src_objects + data_objects)} | web/shell.html web/disc_library.js "
+            f"{' '.join(str(path) for path in web_bgfx_flags())}",
+            # The same objects again, for the browsers with JSPI (game-jspi.js and game-jspi.wasm, beside game.js)
+            f"build build/web/game-jspi.js: link_jspi {' '.join(src_objects + data_objects)} | web/disc_library.js "
+            f"{' '.join(str(path) for path in web_bgfx_flags())}",
             # The page's own Montserrat (variable, so one file is every weight) and its licence, kept in web/ with the page
             # and served beside it: the start screen makes no request to a font CDN, and looks the same offline
+            # The threaded page: the same objects and the audio worklet's (web/audio_worklet.cpp, which only this link has)
+            "build build/web/web/audio_worklet.cpp.o: cxx web/audio_worklet.cpp",
+            f"build build/web/game-mt.js: link_mt {' '.join(src_objects + data_objects)} build/web/web/audio_worklet.cpp.o | "
+            f"web/disc_library.js {' '.join(str(path) for path in web_bgfx_flags())}",
+            # The service worker that makes a host which sends no isolation headers of its own (GitHub Pages) cross-origin
+            # isolated, so the page can load game-mt
+            "build build/web/coi-sw.js: copy web/coi-sw.js",
             "build build/web/montserrat.woff2: copy web/fonts/montserrat.woff2",
             "build build/web/OFL.txt: copy web/fonts/OFL.txt",
-            "build game: phony build/web/game.html build/web/montserrat.woff2 build/web/OFL.txt",
+            "build game: phony build/web/game.html build/web/game-jspi.js build/web/game-mt.js build/web/coi-sw.js "
+            "build/web/montserrat.woff2 build/web/OFL.txt",
         ]
     lines += [
         f"build compile: phony {' '.join(src_objects + data_objects)}",

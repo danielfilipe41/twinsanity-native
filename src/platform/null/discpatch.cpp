@@ -7,6 +7,7 @@
 // anywhere: patching a 930 MB CRASH.BD with a patch that changes a text costs the text's bytes, which is all a page's memory
 // can afford anyway.
 #include "platform/discpatch.h"
+#include "iso9660.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -35,6 +36,7 @@ constexpr u64 MaxFileBytes = 1ull << 30;
 
 std::FILE* g_PatchFile = nullptr; // the patch, while it is read (its bytes are kept, its handle is not)
 std::FILE* g_ImageFile = nullptr; // the disc image the patch is made over
+std::string g_ImagePath;          // its path: when the disc reader opened the same image, the image is read through it
 u64 g_ImageBytes = 0;
 u64 g_Size = 0;
 u64 g_OwnBytes = 0;
@@ -69,6 +71,17 @@ s32 RawImage(u64 offset, u8* out, s32 size)
     {
         return 0;
     }
+#if defined(__EMSCRIPTEN__)
+    // The page's disc: read the way the disc reader reads it, so a read that needs a chunk fetched suspends the game (JSPI)
+    // instead of blocking the page on a synchronous request. A short read falls through to the file below
+    {
+        const s32 wanted = static_cast<s32>(std::min<u64>(static_cast<u64>(size), g_ImageBytes - offset));
+        if (Platform::Iso9660::ReadImageFile(g_ImagePath.c_str(), offset, out, wanted) == wanted)
+        {
+            return wanted;
+        }
+    }
+#endif
     s32 done = 0;
     while (done < size)
     {
@@ -1076,6 +1089,7 @@ bool Platform::DiscPatch::Load(const char* patch, const char* image)
         return false;
     }
     g_ImageFile = std::fopen(image, "rb");
+    g_ImagePath = image != nullptr ? image : "";
     if (g_ImageFile == nullptr)
     {
         std::fprintf(stderr, "discpatch: %s does not open: no image\n", image);
@@ -1190,6 +1204,7 @@ void Platform::DiscPatch::Forget()
         std::fclose(g_ImageFile);
         g_ImageFile = nullptr;
     }
+    g_ImagePath.clear();
     g_ImageBytes = 0;
     g_Size = 0;
     g_OwnBytes = 0;

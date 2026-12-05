@@ -181,13 +181,20 @@ std::unordered_map<const u8*, std::vector<DrawCacheEntry*>> g_entriesOfPacket;
 bool g_entriesMade = false;
 Platform::Graphics::HostDrawCounters g_counters = {};
 
-// The last lookup's answer: more than half of a frame's rigid draws are a packet it already drew (the level's repeated props, the
-// shadow pass's casters), and they come in runs, so the same key is asked for again and again. An entry the retirement emptied fails
-// the check in FindEntry, as does the entry a freed slot was handed to, so this only ever answers with the hash's own answer
-const u8* g_lastEntryPacket = nullptr;
-u32 g_lastEntrySize = 0;
-bool g_lastEntrySkinned = false;
-DrawCacheEntry* g_lastEntry = nullptr;
+// A direct-mapped front cache over g_entryOfPacket: most of a frame's draws are of a packet it already drew (the level's repeated
+// props, the shadow pass's casters), so the probe is a slot compare. A slot holds an entry pointer and is checked against the
+// entry's own key and `used` flag, so it can only answer with an entry that still holds exactly that key: the retirement resets the
+// entry (used false, packet nullptr), a slot handed to another packet holds that packet's key, and RegisterEntry overwrites the
+// slot of the key it registers. A key the hash does not hold is never cached (the miss goes to the hash)
+constexpr u32 EntryFrontSlots = 2048;
+DrawCacheEntry* g_entryFront[EntryFrontSlots] = {};
+
+inline u32 EntryFrontSlot(const u8* packet, u32 packetSize, bool skinned)
+{
+    const size_t address = reinterpret_cast<size_t>(packet);
+    const size_t mixed = (address >> 3) ^ (address >> 14) ^ (static_cast<size_t>(packetSize) * 0x9E3779B1u >> 7) ^ (skinned ? 0x5A5u : 0u);
+    return static_cast<u32>(mixed) & (EntryFrontSlots - 1);
+}
 
 // A retired upload waiting for the frames that could still bind it to run
 struct RetiredDrawBuffers
@@ -770,9 +777,7 @@ void MakeEntries()
     g_entryOfPacket.clear();
     g_entriesOfPacket.clear();
     g_freeEntries.clear();
-    g_lastEntry = nullptr;
-    g_lastEntryPacket = nullptr;
-    g_lastEntrySize = 0;
+    std::fill(std::begin(g_entryFront), std::end(g_entryFront), nullptr);
     for (DrawCacheEntry& entry : g_entries)
     {
         entry.packet = nullptr;
@@ -795,24 +800,22 @@ void MakeEntries()
 // The entry of a packet (nullptr: none)
 DrawCacheEntry* FindEntry(const u8* packet, u32 packetSize, bool skinned)
 {
-    if (g_lastEntry != nullptr && g_lastEntry->used && g_lastEntryPacket == packet && g_lastEntrySize == packetSize &&
-        g_lastEntrySkinned == skinned)
+    DrawCacheEntry*& front = g_entryFront[EntryFrontSlot(packet, packetSize, skinned)];
+    DrawCacheEntry* cached = front;
+    if (cached != nullptr && cached->used && cached->packet == packet && cached->packetSize == packetSize &&
+        cached->skinned == skinned)
     {
-        return g_lastEntry;
+        return cached;
     }
 
     const auto found = g_entryOfPacket.find({packet, packetSize, skinned});
     if (found == g_entryOfPacket.end())
     {
-        g_lastEntry = nullptr;
         return nullptr;
     }
 
-    g_lastEntryPacket = packet;
-    g_lastEntrySize = packetSize;
-    g_lastEntrySkinned = skinned;
-    g_lastEntry = found->second;
-    return g_lastEntry;
+    front = found->second;
+    return found->second;
 }
 
 // The entry a parsed packet was put in, under the key its draws look it up with and under the packet's address, which is
@@ -821,10 +824,7 @@ void RegisterEntry(DrawCacheEntry* entry)
 {
     g_entryOfPacket[{entry->packet, entry->packetSize, entry->skinned}] = entry;
     g_entriesOfPacket[entry->packet].push_back(entry);
-    g_lastEntryPacket = entry->packet;
-    g_lastEntrySize = entry->packetSize;
-    g_lastEntrySkinned = entry->skinned;
-    g_lastEntry = entry;
+    g_entryFront[EntryFrontSlot(entry->packet, entry->packetSize, entry->skinned)] = entry;
 }
 
 // A free entry, else a new one. Entries are never evicted: a live upload must not be destroyed while a draw the
@@ -1122,6 +1122,10 @@ struct RigidInstance
 // whatever it carries, and more than half of a scene frame's rigid draws are a packet the frame already drew
 struct RigidQueued
 {
+    // Left unset: HostDrawRigidPacket writes every field, and the queue's emplace_back would otherwise zero ~300 bytes it then
+    // overwrites, once per rigid draw of the frame
+    RigidQueued() noexcept {}
+
     DrawCacheEntry* entry;
     bgfx::ViewId view;
     u64 state;
@@ -1152,7 +1156,9 @@ static_assert(offsetof(RigidQueued, ambient) == offsetof(RigidQueued, cols) + 12
 // The draws a frame holds before submitting them. Only opaque draws are held: a blended draw's place in the frame's order is its own, so
 // it and everything held before it are submitted where it comes
 constexpr u32 RigidQueueMost = 8192;
-std::vector<RigidQueued> g_rigidQueue;
+// The flush's order over a run: indices into the run's queue as the sort leaves them, or as the draws came for a run that is not
+// sorted. The queue itself stays where the draws put it, so the sort moves four bytes a draw rather than the ~300 of a RigidQueued
+std::vector<u32> g_rigidOrder;
 
 // TEMPORARY probe (TWINSANITY_TEST_AUDIO): why two draws of one packet in one view still do not make one submission, and how much of
 // a frame the shadow volume pass is (the volumes blend with a constant factor, so the queue submits each of them alone)
@@ -1165,7 +1171,56 @@ enum RigidKind : u32
     RigidKindAdditive,
     RigidKindOrdered,
 };
-u32 g_rigidQueueKind = RigidKindNone;
+
+// The draws held, as runs. A run only ever holds one kind of draw and is submitted whole.
+//
+// The scene's own views (the opaque ones and the blended buckets, 2, 3 and 5 to 19) each hold a run of their own. bgfx draws views in
+// their order whatever order they were submitted in, and inside one of these views (ViewMode::Default) it sorts by blend and programme
+// first, so a draw's submission order only ever matters against the other draws of its own view: a blended draw, a skin or a strip
+// there submits that view's run before it and nothing else. One shared run with the queue's old single-run rules held every view's
+// draws, so each of the frame's few hundred blended draws, wherever it was, split every opaque run held -- the opaque view's most of
+// all -- into more submissions than it needed.
+//
+// Every other view (the sky's, the shadows', the particles' and decals', and a scene view a 2D draw made sequential) keeps the shared
+// run, whose flushes are exactly the old single queue's: g_sharedModel follows what that queue would have held, so the shared run is
+// submitted at every point the old one was
+struct RigidRun
+{
+    std::vector<RigidQueued> queue;
+    u32 kind = RigidKindNone;
+};
+
+constexpr u32 RigidSharedRun = 0;
+constexpr u32 RigidViewRuns = 32;
+// The views that may hold a run of their own: the scene's 3D views bgfx sorts by its default mode (view 4 is the screen effect's,
+// which is sequential, and 20 up are the decals', shadows', particles' and the like)
+constexpr u32 RigidOwnRunViews = (1u << 2) | (1u << 3) | (((1u << 15) - 1u) << 5);
+RigidRun g_rigidRuns[1 + RigidViewRuns];
+// The runs holding draws (bit r for g_rigidRuns[r]), so a flush of everything only visits those
+u64 g_rigidRunsHeld = 0;
+// Views a 2D draw has made sequential (draw2d.cpp): their submission order is the picture's, so they go back to the shared run
+u32 g_rigidSequentialViews = 0;
+
+// The old single queue's state, kept to decide when the shared run is submitted: its kind, how many draws it held, and the last
+// draw when that one was ordered (two of them, so the draw being built does not overwrite the one it is compared with)
+struct RigidSharedModel
+{
+    u32 kind = RigidKindNone;
+    u32 count = 0;
+};
+RigidSharedModel g_sharedModel;
+RigidQueued g_orderedDraws[2];
+u32 g_orderedDrawNext = 0;
+
+u32 RigidRunOf(bgfx::ViewId view)
+{
+    if (view < RigidViewRuns && ((RigidOwnRunViews >> view) & 1u) != 0 && ((g_rigidSequentialViews >> view) & 1u) == 0)
+    {
+        return 1 + view;
+    }
+
+    return RigidSharedRun;
+}
 
 
 // Whether two draws make the same submission (everything but the matrix)
@@ -1334,9 +1389,10 @@ void OverdrawDraw(bgfx::ProgramHandle& program, u64& state, bool skinned)
 // The pool clamps to what is left of the frame's space, so a short answer is drawn as the part that fits and the rest follows
 // arena is the flush's one allocation and arenaStart the group's run inside it; null when the pool had no room, and the group
 // allocates its own
-void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceDataBuffer* arena, u32 arenaStart)
+void SubmitRigidGroup(const RigidQueued* queue, const u32* group, u32 count, const bgfx::InstanceDataBuffer* arena,
+                      u32 arenaStart)
 {
-    const RigidQueued& first = group[0];
+    const RigidQueued& first = queue[group[0]];
     bgfx::ProgramHandle program = first.program;
     u64 state = first.state;
     OverdrawDraw(program, state, false);
@@ -1390,8 +1446,9 @@ void SubmitRigidGroup(const RigidQueued* group, u32 count, const bgfx::InstanceD
         auto* instances = reinterpret_cast<RigidInstance*>(buffer.data);
         for (u32 index = 0; index < available; index++)
         {
-            std::memcpy(instances[index].mvp, group[done + index].mvp, sizeof(instances[index].mvp));
-            std::memcpy(instances[index].lightDirs, group[done + index].lightDirs, sizeof(instances[index].lightDirs));
+            const RigidQueued& draw = queue[group[done + index]];
+            std::memcpy(instances[index].mvp, draw.mvp, sizeof(instances[index].mvp));
+            std::memcpy(instances[index].lightDirs, draw.lightDirs, sizeof(instances[index].lightDirs));
         }
 
         bgfx::setInstanceDataBuffer(&buffer, 0, available);
@@ -1418,27 +1475,34 @@ struct RigidSortKey
     u64 state;
     u64 secondary;
     u32 index;
+    // The draw's packet, for the comparison after the three above: kept here (it fills the key's padding on a 32-bit build) so
+    // telling two packets apart does not fetch either draw
+    const DrawCacheEntry* entry;
 };
 
 // The sort's order: a submission's shared state first, so the draws that make one submission end up side by side. bgfx sorts the
 // frame's own submits by view, then blend, then programme (SortKey::encodeDraw), and keeps this order only as the tie-break inside
 // that -- so the view leads here too, and the programme comes before the texture: a texture run that crossed either boundary was going
 // to be taken apart anyway. What is left for this order to decide is which draws of one programme and blend state end up adjacent
-void SortRigidQueue()
+void SortRigidQueue(const std::vector<RigidQueued>& rigidQueue)
 {
     static std::vector<RigidSortKey> keys;
-    static std::vector<RigidQueued> sorted;
 
-    const size_t count = g_rigidQueue.size();
+    const size_t count = rigidQueue.size();
+    g_rigidOrder.resize(count);
     if (count < 2)
     {
+        for (size_t i = 0; i < count; i++)
+        {
+            g_rigidOrder[i] = static_cast<u32>(i);
+        }
         return;
     }
 
     keys.resize(count);
     for (size_t i = 0; i < count; i++)
     {
-        const RigidQueued& q = g_rigidQueue[i];
+        const RigidQueued& q = rigidQueue[i];
         RigidSortKey& k = keys[i];
         k.primary = (static_cast<u64>(q.view) << 32) | (static_cast<u64>(q.program.idx) << 16) | static_cast<u64>(q.texture.idx);
         k.state = q.state;
@@ -1447,9 +1511,10 @@ void SortRigidQueue()
         k.secondary = (static_cast<u64>(q.blendFactor) << 17) | (q.minifiesThroughMips ? 0x10000u : 0u) |
                       static_cast<u64>(q.entry->page);
         k.index = static_cast<u32>(i);
+        k.entry = q.entry;
     }
 
-    const RigidQueued* queue = g_rigidQueue.data();
+    const RigidQueued* queue = rigidQueue.data();
     std::sort(keys.begin(), keys.end(),
               [queue](const RigidSortKey& ka, const RigidSortKey& kb)
               {
@@ -1459,34 +1524,35 @@ void SortRigidQueue()
                   if (ka.state != kb.state) return ka.state < kb.state;
                   if (ka.secondary != kb.secondary) return ka.secondary < kb.secondary;
 
-                  const RigidQueued& a = queue[ka.index];
-                  const RigidQueued& b = queue[kb.index];
-
                   // The two draws' packets, before the uniform run: a level's props share a handful of textures, so the draws that reach here
                   // are mostly different packets with the same programme, texture and state, and they settle on one integer rather than a
                   // 144-byte comparison. Everything a level's picture depends on is already equal above this line, and the order among
                   // draws that share it is no order (opaque and additive runs both commute), so this only moves the comparisons off the
                   // frame's lap: the bulk compare now runs for the repeats, which are the draws that merge anyway
-                  if (a.entry != b.entry) return a.entry < b.entry;
+                  if (ka.entry != kb.entry) return ka.entry < kb.entry;
+
+                  const RigidQueued& a = queue[ka.index];
+                  const RigidQueued& b = queue[kb.index];
 
                   // The six uniform blocks are contiguous and all the same width in both draws, so one comparison over the run of them orders
                   // them exactly as comparing each in turn did
                   return std::memcmp(&a.alpha, &b.alpha, RigidUniformBytes) < 0;
               });
 
-    // Permute once: each element is copied a single time into the reused buffer, which then becomes the queue
-    sorted.resize(count);
+    // The order the flush walks: the queue stays put, which saved copying every draw once more into a sorted queue
     for (size_t i = 0; i < count; i++)
     {
-        sorted[i] = g_rigidQueue[keys[i].index];
+        g_rigidOrder[i] = keys[i].index;
     }
-    std::swap(g_rigidQueue, sorted);
 }
 
-void FlushRigidQueue()
+void FlushRigidRun(u32 runIndex)
 {
-    if (g_rigidQueue.empty())
+    RigidRun& run = g_rigidRuns[runIndex];
+    std::vector<RigidQueued>& rigidQueue = run.queue;
+    if (rigidQueue.empty())
     {
+        run.kind = RigidKindNone;
         return;
     }
 
@@ -1495,14 +1561,24 @@ void FlushRigidQueue()
     // Grouped by what a submission shares: the opaque draws held are depth tested and write their own samples, so their order among
     // themselves is not the picture's -- their order against a blended draw is, which is why a blended draw flushes them. A held run of
     // ordered draws is already the frame's order and all one submission, so sorting it would only say so again
-    if (g_rigidQueueKind != RigidKindOrdered)
+    if (run.kind != RigidKindOrdered)
     {
-        SortRigidQueue();
+        SortRigidQueue(rigidQueue);
     }
+    else
+    {
+        g_rigidOrder.resize(rigidQueue.size());
+        for (size_t i = 0; i < rigidQueue.size(); i++)
+        {
+            g_rigidOrder[i] = static_cast<u32>(i);
+        }
+    }
+    const RigidQueued* queue = rigidQueue.data();
+    const u32* order = g_rigidOrder.data();
 
     // One instance allocation for the whole flush: the pool is a bump allocator that resets every frame, so a group asking for its own
     // share was one call (and one copy) per submission for what is a contiguous run of matrices
-    const u32 total = static_cast<u32>(g_rigidQueue.size());
+    const u32 total = static_cast<u32>(rigidQueue.size());
     bgfx::InstanceDataBuffer arena = {};
     u32 arenaCount = 0;
     if (total > 0)
@@ -1514,26 +1590,72 @@ void FlushRigidQueue()
             auto* instances = reinterpret_cast<RigidInstance*>(arena.data);
             for (u32 index = 0; index < arenaCount; index++)
             {
-                std::memcpy(instances[index].mvp, g_rigidQueue[index].mvp, sizeof(instances[index].mvp));
-                std::memcpy(instances[index].lightDirs, g_rigidQueue[index].lightDirs, sizeof(instances[index].lightDirs));
+                const RigidQueued& draw = queue[order[index]];
+                std::memcpy(instances[index].mvp, draw.mvp, sizeof(instances[index].mvp));
+                std::memcpy(instances[index].lightDirs, draw.lightDirs, sizeof(instances[index].lightDirs));
             }
         }
     }
 
     size_t start = 0;
-    for (size_t index = 1; index <= g_rigidQueue.size(); index++)
+    for (size_t index = 1; index <= total; index++)
     {
-        if (index == g_rigidQueue.size() || !RigidSame(g_rigidQueue[start], g_rigidQueue[index]))
+        if (index == total || !RigidSame(queue[order[start]], queue[order[index]]))
         {
             const u32 count = static_cast<u32>(index - start);
             const bool inArena = static_cast<u32>(start) + count <= arenaCount;
-            SubmitRigidGroup(&g_rigidQueue[start], count, inArena ? &arena : nullptr, static_cast<u32>(start));
+            SubmitRigidGroup(queue, &order[start], count, inArena ? &arena : nullptr, static_cast<u32>(start));
             start = index;
         }
     }
 
-    g_rigidQueue.clear();
-    g_rigidQueueKind = RigidKindNone;
+    rigidQueue.clear();
+    run.kind = RigidKindNone;
+    g_rigidRunsHeld &= ~(1ull << runIndex);
+}
+
+// The shared run, at a point the old single queue would have been submitted: that queue starts empty again
+void FlushRigidShared()
+{
+    FlushRigidRun(RigidSharedRun);
+    g_sharedModel.kind = RigidKindNone;
+    g_sharedModel.count = 0;
+}
+
+// Everything held, every view's run: before something that has to come after all of it (the end of the frame, a page retired)
+void FlushRigidQueue()
+{
+    FlushRigidShared();
+    u64 held = g_rigidRunsHeld;
+    while (held != 0)
+    {
+        const u32 runIndex = static_cast<u32>(__builtin_ctzll(held));
+        held &= held - 1;
+        FlushRigidRun(runIndex);
+    }
+}
+
+// What a draw that is not held submits first in its view: that view's run, and the shared run as the old queue had it (everything
+// held then went before any such draw)
+void FlushRigidForView(bgfx::ViewId view)
+{
+    FlushRigidShared();
+    const u32 runIndex = RigidRunOf(view);
+    if (runIndex != RigidSharedRun)
+    {
+        FlushRigidRun(runIndex);
+    }
+}
+
+void PushRigid(u32 runIndex, u32 kind, const RigidQueued* draw)
+{
+    RigidRun& run = g_rigidRuns[runIndex];
+    if (draw != nullptr)
+    {
+        run.queue.push_back(*draw);
+    }
+    run.kind = kind;
+    g_rigidRunsHeld |= 1ull << runIndex;
 }
 
 namespace
@@ -1565,6 +1687,22 @@ const Matrix4x4* ClipSpaceDepth(const Matrix4x4& mvp, Matrix4x4* converted)
     }
     return converted;
 }
+
+// ClipSpaceDepth written straight into a queued draw's matrix: the same arithmetic, without the 64-byte scratch matrix the
+// queue then copied again
+void ClipSpaceDepthInto(const Matrix4x4& mvp, f32* out)
+{
+    std::memcpy(out, &mvp, sizeof(Matrix4x4));
+    if (Platform::Graphics::HostHomogeneousDepth())
+    {
+        return;
+    }
+
+    for (u32 row = 0; row < 4; row++)
+    {
+        out[row * 4 + 2] = 0.5f * (mvp.m[row][2] + mvp.m[row][3]);
+    }
+}
 }
 
 bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, const Matrix4x4* mvp,
@@ -1576,10 +1714,6 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
     {
         return false;
     }
-
-    // This renderer's clip space: the caller's matrix untouched, a converted copy only where the depth range needs
-    Matrix4x4 converted;
-    mvp = ClipSpaceDepth(*mvp, &converted);
 
     MakeShared();
     MakeEntries();
@@ -1681,9 +1815,38 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
         std::memcpy(alpha, g_noAlphaTest, sizeof(alpha));
     }
 
-    // Every field below is written, so `= {}` would only zero ~300 bytes this then overwrites, once per rigid draw of
-    // the frame (thousands of them)
-    RigidQueued queued;
+    // Where the draw is built: straight in the queue for a draw that joins a run (the flushes that come first do not depend on
+    // it), which saves a ~300-byte copy per rigid draw; a blended draw that keeps its place is built aside, since whether it joins
+    // the run held is decided by comparing it with that run
+    const u32 kind = RigidDrawKind(state);
+    const u32 runIndex = RigidRunOf(view);
+    RigidRun& run = g_rigidRuns[runIndex];
+    if (kind != RigidKindOrdered)
+    {
+        // A run only ever holds one kind: the draws held are submitted when the kind changes, so an additive run keeps the place in
+        // the frame it was drawn at. The shared run goes where the old single queue went (g_sharedModel); a view's own run goes when
+        // its own kind changes
+        if (g_sharedModel.kind != RigidKindNone && g_sharedModel.kind != kind)
+        {
+            FlushRigidShared();
+        }
+
+        if (g_sharedModel.count >= RigidQueueMost)
+        {
+            FlushRigidShared();
+        }
+
+        if (runIndex != RigidSharedRun &&
+            ((run.kind != RigidKindNone && run.kind != kind) || run.queue.size() >= RigidQueueMost))
+        {
+            FlushRigidRun(runIndex);
+        }
+
+        g_sharedModel.kind = kind;
+        g_sharedModel.count++;
+        PushRigid(runIndex, kind, nullptr);
+    }
+    RigidQueued& queued = kind != RigidKindOrdered ? run.queue.emplace_back() : g_orderedDraws[g_orderedDrawNext];
     queued.entry = entry;
     queued.view = view;
     queued.state = state;
@@ -1714,11 +1877,10 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
     std::memcpy(queued.dirs, lightDirs, sizeof(queued.dirs));
     std::memcpy(queued.cols, lightCols, sizeof(queued.cols));
     std::memcpy(queued.ambient, lightAmbient, sizeof(queued.ambient));
-    std::memcpy(queued.mvp, mvp, sizeof(queued.mvp));
+    // This renderer's clip space: the caller's matrix as it is, or with the depth range put in where the backend needs it
+    ClipSpaceDepthInto(*mvp, queued.mvp);
     std::memcpy(queued.lightDirs, instanceLightDirs, sizeof(queued.lightDirs));
 
-
-    const u32 kind = RigidDrawKind(state);
     if (kind == RigidKindOrdered)
     {
         // Its place in the frame's order is its own: everything held is submitted before it and it goes where it came. The game draws
@@ -1726,41 +1888,46 @@ bool HostDrawRigidPacket(const u8* packet, u32 packetSize, u32 vertexCount, cons
         // place with the same state: their order is no order, so they are held together and go to the driver as one instanced submit.
         // Anything else goes alone, as it must
         g_counters.rigidBlended++;
-        const bool joinsRun = g_rigidQueueKind == RigidKindOrdered && !g_rigidQueue.empty() &&
-                              g_rigidQueue.size() < RigidQueueMost && RigidSameDraw(g_rigidQueue.back(), queued);
-        if (!joinsRun)
+        // The old single queue's answer, for the shared run: the last draw of all, when that one was ordered too
+        const RigidQueued& previousOrdered = g_orderedDraws[g_orderedDrawNext ^ 1u];
+        const bool sharedJoins = g_sharedModel.kind == RigidKindOrdered && g_sharedModel.count != 0 &&
+                                 g_sharedModel.count < RigidQueueMost && RigidSameDraw(previousOrdered, queued);
+        // The view's own run's: the last draw held in this view
+        const bool runJoins = runIndex == RigidSharedRun
+                                  ? sharedJoins
+                                  : run.kind == RigidKindOrdered && !run.queue.empty() && run.queue.size() < RigidQueueMost &&
+                                        RigidSameDraw(run.queue.back(), queued);
+        if (!sharedJoins)
         {
-            if (!g_rigidQueue.empty())
+            if (!g_rigidRuns[RigidSharedRun].queue.empty())
             {
                 g_counters.rigidFlushBlended++;
             }
 
-            FlushRigidQueue();
-            g_rigidQueueKind = RigidKindOrdered;
+            FlushRigidShared();
+        }
+        if (!runJoins && runIndex != RigidSharedRun)
+        {
+            if (!run.queue.empty())
+            {
+                g_counters.rigidFlushBlended++;
+            }
+
+            FlushRigidRun(runIndex);
         }
 
-        g_rigidQueue.push_back(queued);
-        if (!joinsRun)
+        g_sharedModel.kind = RigidKindOrdered;
+        g_sharedModel.count++;
+        PushRigid(runIndex, RigidKindOrdered, &queued);
+        if (!sharedJoins)
         {
-            FlushRigidQueue();
+            FlushRigidShared();
         }
-    }
-    else
-    {
-        // A run only ever holds one kind: the draws held are submitted when the kind changes, so an additive run keeps the place in
-        // the frame it was drawn at
-        if (g_rigidQueueKind != RigidKindNone && g_rigidQueueKind != kind)
+        if (!runJoins && runIndex != RigidSharedRun)
         {
-            FlushRigidQueue();
+            FlushRigidRun(runIndex);
         }
-
-        if (g_rigidQueue.size() >= RigidQueueMost)
-        {
-            FlushRigidQueue();
-        }
-
-        g_rigidQueueKind = kind;
-        g_rigidQueue.push_back(queued);
+        g_orderedDrawNext ^= 1u;
     }
 
     g_counters.rigidDraws++;
@@ -1790,8 +1957,9 @@ bool HostDrawSkinPacket(const u8* packet, u32 packetSize, u32 vertexCount, u32 s
     const bool shaped = blendPart != nullptr && blendShapeIds != nullptr && blendWeights != nullptr &&
                         blendCount != 0 && blendPart->shapeCount != 0;
 
-    // The rigid draws held are submitted first: a skin draw may blend, and its order against them is its own
-    FlushRigidQueue();
+    // The rigid draws held in its view are submitted first: a skin draw may blend, and its order against them is its own (the
+    // other views' runs are drawn in their views' order whenever they are submitted)
+    FlushRigidForView(view);
 
     MakeShared();
     MakeEntries();
@@ -2043,7 +2211,7 @@ bool HostDrawScreenModel(const HostScreenModel* model, const Matrix4x4* mvp, bgf
     Matrix4x4 converted;
     mvp = ClipSpaceDepth(*mvp, &converted);
 
-    FlushRigidQueue();
+    FlushRigidForView(view);
     MakeShared();
     const bgfx::VertexLayout layout = RigidLayout();
     // The transient vertex buffer the strip is written into: bgfx clamps the request to what is left of the frame's
@@ -2243,6 +2411,23 @@ bool HostOcclusionLine(char* out, size_t size)
 void HostFlushRigidInstances()
 {
     FlushRigidQueue();
+}
+
+void HostNoteSequentialView(bgfx::ViewId view)
+{
+    // A 2D draw's view takes its draws in the order they come, so the rigid draws held in it go first and the view goes back to the
+    // shared run, which keeps the old single queue's order against such a view's other draws
+    if (view >= RigidViewRuns || ((g_rigidSequentialViews >> view) & 1u) != 0)
+    {
+        return;
+    }
+
+    const u32 runIndex = RigidRunOf(view);
+    if (runIndex != RigidSharedRun)
+    {
+        FlushRigidRun(runIndex);
+    }
+    g_rigidSequentialViews |= 1u << view;
 
 
 }

@@ -52,4 +52,7 @@ s32 ReadAt(s32 file, u32 offset, void* buffer, s32 size);
 // undone on the way (no raw-sector remapping, no patch, no mod's file): a host that can fetch part of the image itself (the
 // page's disc) reads it without this layer. False when the host must go through ReadAt
 bool ImageRange(s32 file, u32 offset, u32 size, u32* imageOffset);
+// The web's JSPI build: whether the wasm stack running now may suspend on a disc read the page has to fetch (the start-up's
+// and a frame's step, entered through WebAssembly.promising), rather than block on it. Off by default and everywhere else
+void SetReadsMaySuspend(bool maySuspend);
 }

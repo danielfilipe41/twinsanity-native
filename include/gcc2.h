@@ -3,6 +3,10 @@
 #include "abi.h"
 #include "common.h"
 
+#if defined(__EMSCRIPTEN__)
+#include "wasmcall.h"
+#endif
+
 // The game was built with GCC 2.9x, whose C++ ABI modern compilers don't speak. Its classes keep their vtable pointer after the
 // members of the first class that declares a virtual function (not at offset 0), and a vtable is an array of entries of 8 bytes:
 // the offset to add to the object, an index only virtual bases use, and the function. Entry 0 is empty (there's no RTTI).
@@ -31,6 +35,21 @@ inline Result CallVirtual(const void* object, const GccVTableEntry* vtable, u32 
         return reinterpret_cast<Result (*)(void*, Args...)>(entry.function)(self, args...);
     }
 #else
+#if defined(__EMSCRIPTEN__)
+    // A function whose own signature is not the site's (wasmcall.h): carried across rather than trapping
+    {
+        const u32 index = static_cast<u32>(reinterpret_cast<uintptr_t>(entry.function));
+        if (index < WasmCall::g_SignatureCount)
+        {
+            const u32 signature = WasmCall::g_Signatures[index];
+            constexpr u32 site = WasmCall::SignatureOf<Result, void*, Args...>();
+            if (signature != 0 && signature != site)
+            {
+                return WasmCall::Dispatch<Result>(signature, entry.function, self, args...);
+            }
+        }
+    }
+#endif
     // Elsewhere the entries are the C++ functions themselves, whose arguments are in their declaration's order:
     // going through CallEabi would reorder them (floats first) and shift `this` into the wrong slot, so a member
     // taking one float would be handed (value, this) and read a null `this`. The entries are cdecl on every host

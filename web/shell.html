@@ -262,6 +262,38 @@
 </div>
 </div>
 <script>
+  // Cross-origin isolation, for the threaded build (game-mt.js, which mixes the sound on the browser's audio thread): a host that
+  // sends no isolation headers (GitHub Pages) gets them from web/coi-sw.js, a service worker that adds them to the page's own
+  // documents and scripts. The first visit registers it and reloads once it is in charge, so the page comes back isolated -- but
+  // only while the player has not touched anything yet (a picked disc would not survive a reload): otherwise the next visit is
+  // the isolated one. ?nomt leaves it all out
+  (function () {
+    if (self.crossOriginIsolated || !self.isSecureContext || !('serviceWorker' in navigator) ||
+        /[?&]nomt\b/.test(location.search)) {
+      return;
+    }
+    var touched = false;
+    ['pointerdown', 'keydown', 'touchstart', 'drop'].forEach(function (name) {
+      document.addEventListener(name, function () { touched = true; }, { capture: true, once: true });
+    });
+    var key = 'twinsanity-isolation-reload';
+    function reloadOnce() {
+      if (touched || sessionStorage.getItem(key)) {
+        return;
+      }
+      sessionStorage.setItem(key, '1');
+      location.reload();
+    }
+    navigator.serviceWorker.register('coi-sw.js').then(function () {
+      if (navigator.serviceWorker.controller) {
+        // In charge already and still not isolated: this load came before it was, or the headers did not take
+        reloadOnce();
+        return;
+      }
+      navigator.serviceWorker.addEventListener('controllerchange', reloadOnce);
+    }).catch(function () {});
+  })();
+
   var lines = [];
   // The page's own timers, so a run can stop them when the page goes away
   var timers = [];
@@ -525,6 +557,30 @@
     printErr: report,
     onAbort: function (what) {
       report('stopped: ' + what);
+      // The JSPI build stopped before it drew a frame (a browser whose JSPI is incomplete, a suspend the build did not expect):
+      // the synchronous build is the one that runs everywhere, so the page runs that instead. A disc the page fetches is
+      // fetched again after the reload; a file the player picked cannot be carried over, so that case gets a link instead
+      // The threaded build the same way, one step down: the JSPI build without threads
+      if (Module.twinsanityThreaded && !Module.twinsanityFramesDrawn && !/[?&]nomt\b/.test(location.search)) {
+        var unthreaded = location.pathname + (location.search ? location.search + '&' : '?') + 'nomt' + location.hash;
+        if (!Module.twinsanityDiscPicked) {
+          report('web: the threaded build stopped before its first frame, reloading without threads');
+          location.replace(unthreaded);
+          return;
+        }
+        report('web: the threaded build stopped before its first frame; open ' + unthreaded + ' to play without threads');
+        showLog();
+        return;
+      }
+      if (Module.twinsanityJspi && !Module.twinsanityFramesDrawn && !/[?&]nojspi\b/.test(location.search)) {
+        var plain = location.pathname + (location.search ? location.search + '&' : '?') + 'nojspi' + location.hash;
+        if (!Module.twinsanityDiscPicked) {
+          report('web: the JSPI build stopped before its first frame, reloading with the synchronous build');
+          location.replace(plain);
+          return;
+        }
+        report('web: the JSPI build stopped before its first frame; open ' + plain + ' to play on the synchronous build');
+      }
       showLog();
     },
     onRuntimeInitialized: function () {
@@ -1025,7 +1081,12 @@
 
     // The image mounted as a file system: a read is answered out of the chunks already fetched and fetches any other chunk
     // then, and only the most recently used are kept, so the page's memory does not grow with the disc
-    function discFilesystem(url, size) {
+    // chunkUrl, when given, is a function (index, chunkSize) -> URL of tools/web_host.py's chunk endpoint, which answers one
+    // chunk as a plain GET and gzips it when the browser takes gzip (the browser inflates before the page sees a byte). The
+    // phone-over-Wi-Fi case is bound by bytes, and the .BD level archives compress ~2.4x with gzip at 256 KB (measured on the
+    // server, python zlib; it packs at level 2 and packs the next chunks ahead of the page's requests). Any other host
+    // (GitHub Pages, a ?disc= URL, a blob) has no such endpoint and is read with Range requests as before
+    function discFilesystem(url, size, chunkUrl) {
       // 2 MB a read: each one is a blocking request plus a byte-by-byte decode of the response string, so fewer, larger reads
       // cost less per byte than many small ones. 32 of them kept is the same 64 MB of disc the page held before
       // 256 KB. Swept in real headed runs on the same route, lookahead off: two windows, then a real area load
@@ -1039,6 +1100,9 @@
       // so that window is one frame doing several adjacent reads in a row against a cold disc. No chunk size fixes that --
       // it is a synchronous read per chunk, and only reading without blocking would
       var chunkSize = 1 << 18;
+      // Bytes the chunk endpoint actually sent (after gzip), against the raw bytes those chunks held: the saving on the wire
+      var encodedBytes = 0;
+      var encodedRaw = 0;
       var chunks = new Map();
       var order = [];
       var kept = 32;
@@ -1099,7 +1163,7 @@
 
       function cost() {
         var now = performance.now();
-        if ((readCount === 0 && readAsync === 0) || now - lastCost < 5000) {
+        if ((readCount === 0 && readAsync === 0 && suspendReads === 0) || now - lastCost < 5000) {
           return;
         }
         report('disc: ' + readCount + ' blocking reads, ' + Math.round(readBytes / 1048576) + ' MB fetched (' +
@@ -1110,7 +1174,13 @@
                ' ms, gaps <16/<50/<200/<1000/rest ' + gapBuckets.join('/') + ', lookahead took ' + prefetchWins + ' of ' +
                prefetched + ', collisions ' + readCollisions + ', async ' + readAsync + ' reads ' +
                Math.round(readAsyncBytes / 1048576) + ' MB, ' + readRequests + ' requests, ' + Math.round(readAsyncMs) +
-               ' ms wall (worst ' + Math.round(readAsyncWorst) + ' ms)');
+               ' ms wall (worst ' + Math.round(readAsyncWorst) + ' ms)' +
+               (suspendReads > 0 || suspendFailed > 0 ? ', suspended ' + suspendReads + ' reads ' + suspendChunks + ' chunks ' +
+                Math.round(suspendMs) + ' ms wall (worst ' + Math.round(suspendWorst) + ' ms)' +
+                (suspendFailed > 0 ? ', ' + suspendFailed + ' failed' : '') +
+                (Module.twinsanityFramesHeld ? ', ' + Module.twinsanityFramesHeld + ' frames held' : '') : '') +
+               (chunkUrl ? ', wire ' + (encodedBytes / 1048576).toFixed(1) + ' MB of ' + (encodedRaw / 1048576).toFixed(1) +
+                           ' MB via chunk endpoint (' + (encodedBytes > 0 ? (encodedRaw / encodedBytes).toFixed(2) : '-') + 'x)' : ''));
         lastCost = now;
         readCount = 0;
         readBytes = 0;
@@ -1133,6 +1203,52 @@
         readAsyncMs = 0;
         readAsyncWorst = 0;
         readRequests = 0;
+        suspendReads = 0;
+        suspendChunks = 0;
+        suspendMs = 0;
+        suspendWorst = 0;
+        suspendFailed = 0;
+        Module.twinsanityFramesHeld = 0;
+        encodedBytes = 0;
+        encodedRaw = 0;
+      }
+
+      // What the chunk endpoint said it sent (X-Chunk-Encoded-Length), when the response carries it
+      function noteWire(request, length) {
+        var sent = Number(request.getResponseHeader('X-Chunk-Encoded-Length'));
+        if (sent > 0) {
+          encodedBytes += sent;
+          encodedRaw += length;
+        }
+      }
+
+      // The blocking fetch of one chunk, by whichever transport the host offers. The chunk endpoint's GET is the same sync XHR
+      // as readRange's, without the Range header
+      function readChunkBytes(index, start, length) {
+        if (!chunkUrl) {
+          return readRange(url, start, length);
+        }
+        var request = new XMLHttpRequest();
+        request.open('GET', chunkUrl(index, chunkSize), false);
+        request.overrideMimeType('text/plain; charset=x-user-defined');
+        var asked = performance.now();
+        request.send();
+        readCost.request += performance.now() - asked;
+        if (request.status !== 200) {
+          throw new Error('chunk ' + index + ' ' + request.status + ' ' + request.statusText);
+        }
+        noteWire(request, length);
+        var text = request.responseText;
+        if (text.length !== length) {
+          throw new Error('chunk ' + index + ' is ' + text.length + ' bytes, wanted ' + length);
+        }
+        var bytes = new Uint8Array(length);
+        var began = performance.now();
+        for (var at = 0; at < length; at++) {
+          bytes[at] = text.charCodeAt(at) & 0xFF;
+        }
+        readCost.decode += performance.now() - began;
+        return bytes;
       }
 
       // The next chunk, fetched while the page is free: the read that needs it then finds it held, or joins the request it
@@ -1179,7 +1295,7 @@
           readCollisions++;
         }
         var began = performance.now();
-        var bytes = readRange(url, start, length);
+        var bytes = readChunkBytes(index, start, length);
         var took = performance.now() - began;
         if (lastMiss >= 0) {
           if (index === lastMiss + 1) {
@@ -1217,9 +1333,11 @@
         var promise = new Promise(function (resolve, reject) {
           var request = new XMLHttpRequest();
           try {
-            request.open('GET', url, true);
+            request.open('GET', chunkUrl ? chunkUrl(index, chunkSize) : url, true);
             request.responseType = 'arraybuffer';
-            request.setRequestHeader('Range', 'bytes=' + start + '-' + (start + length - 1));
+            if (!chunkUrl) {
+              request.setRequestHeader('Range', 'bytes=' + start + '-' + (start + length - 1));
+            }
           } catch (error) {
             delete pendingChunks[index];
             reject(error);
@@ -1228,6 +1346,16 @@
           request.onload = function () {
             delete pendingChunks[index];
             var whole = new Uint8Array(request.response || new ArrayBuffer(0));
+            if (chunkUrl) {
+              if (request.status === 200 && whole.length === length) {
+                noteWire(request, length);
+                remember(index, whole);
+                resolve(whole);
+              } else {
+                reject(new Error('chunk ' + index + ' ' + request.status));
+              }
+              return;
+            }
             if (request.status === 206) {
               remember(index, whole);
               resolve(whole);
@@ -1337,6 +1465,90 @@
 
       Module.twinsanityCopyCached = copyRange;
       Module.twinsanityReadInto = startRead;
+
+      // The JSPI build's reads (web/disc_library.js, src/platform/null/iso9660.cpp): every read of the image the game makes,
+      // where the synchronous build's go through streamOps.read below. What is held is copied at once (twinsanityDiscCopy); a
+      // read that needs chunks fetched suspends the game's stack, and the chunks it needs -- its own and no others, a read-ahead
+      // was measured to fetch what the game never took -- are fetched a few at once and copied into the game's memory as each
+      // one lands, so a read longer than the chunks the page keeps does not lose its first chunks before its last arrive. The
+      // fetches are loadChunk's: arraybuffer responses (no string to decode), joined with any the stream path already started
+      var suspendParallel = 4;
+      var suspendReads = 0;
+      var suspendChunks = 0;
+      var suspendMs = 0;
+      var suspendWorst = 0;
+      var suspendFailed = 0;
+
+      Module.twinsanityDiscCopy = function (offset, length, destination) {
+        if (length <= 0 || offset < 0 || offset + length > size) {
+          return -1;
+        }
+        return copyRange(offset, length, destination);
+      };
+
+      Module.twinsanityDiscRead = function (offset, length, destination) {
+        if (length <= 0 || offset < 0 || offset + length > size) {
+          return Promise.resolve(-1);
+        }
+        var began = performance.now();
+        var first = Math.floor(offset / chunkSize);
+        var last = Math.floor((offset + length - 1) / chunkSize);
+        var end = offset + length;
+
+        // The part of a chunk the read covers, into the game's memory. Module.HEAPU8 is looked up at the copy: the heap may
+        // have grown (and its view been replaced) while the read waited
+        function place(index, bytes) {
+          var start = Math.max(offset, index * chunkSize);
+          var stop = Math.min(end, index * chunkSize + bytes.length);
+          if (stop <= start) {
+            return 0;
+          }
+          var within = start - index * chunkSize;
+          Module.HEAPU8.set(bytes.subarray(within, within + (stop - start)), destination + (start - offset));
+          return stop - start;
+        }
+
+        var missing = [];
+        var placed = 0;
+        for (var index = first; index <= last; index++) {
+          var held = chunks.get(index);
+          if (held) {
+            placed += place(index, held);
+          } else {
+            missing.push(index);
+          }
+        }
+        var next = 0;
+        function lane() {
+          if (next >= missing.length) {
+            return Promise.resolve();
+          }
+          var index = missing[next++];
+          return loadChunk(index).then(function (bytes) {
+            placed += place(index, bytes);
+            return lane();
+          });
+        }
+        var lanes = [];
+        for (var count = 0; count < Math.min(suspendParallel, missing.length); count++) {
+          lanes.push(lane());
+        }
+        return Promise.all(lanes).then(function () {
+          var took = performance.now() - began;
+          suspendReads++;
+          suspendChunks += missing.length;
+          suspendMs += took;
+          suspendWorst = Math.max(suspendWorst, took);
+          readServed += placed;
+          cost();
+          return placed === length ? length : -1;
+        }, function (error) {
+          // The game reads it again through the file system (iso9660.cpp), which blocks but does not fail it
+          suspendFailed++;
+          report('disc: suspended read failed: ' + error);
+          return -1;
+        });
+      };
 
       // The movie player's read-ahead (src/platform/sdl3/movie/movie.cpp ReadAhead): the chunks of the range a movie reads next,
       // fetched in the background so its reads find them held (twinsanityCopyCached) instead of blocking a frame on a request.
@@ -1584,10 +1796,27 @@
       });
     }
 
-    function mountDisc(url, size) {
+    // The chunk endpoint's URL for a disc URL whose HEAD carried X-Disc-Chunks (the image's identity, which keys the URL so a
+    // browser may keep a chunk forever), or null. The header is only readable on the page's own origin, so a ?disc= URL on
+    // another host never gets here
+    function chunkEndpoint(url, identity) {
+      if (!identity) {
+        return null;
+      }
+      var base = new URL(url, location.href);
+      return function (index, chunkSize) {
+        return new URL('disc.chunks/' + index + '?size=' + chunkSize + '&v=' + encodeURIComponent(identity), base).href;
+      };
+    }
+
+    function mountDisc(url, size, identity) {
       try { FS.unmount('/disc'); } catch (error) {}
       try { FS.mkdir('/disc'); } catch (error) {}
-      FS.mount(discFilesystem(url, size), {}, '/disc');
+      var endpoint = chunkEndpoint(url, identity);
+      if (endpoint) {
+        report('disc: chunks from the host\'s chunk endpoint (gzip when the browser takes it)');
+      }
+      FS.mount(discFilesystem(url, size, endpoint), {}, '/disc');
       discSource = { url: url, size: size };
       // The probe fetches 8 MB to compare the two transports, and that answer is now in the sweep above: it runs only
       // when asked (?probe), not on every run's start-up
@@ -1626,7 +1855,7 @@
         if (ranges && size > 0) {
           status.textContent = 'Playing…';
           report('streaming the disc: ' + Math.round(size / 1048576) + ' MB, read a chunk at a time as the game asks');
-          mountDisc(url, size);
+          mountDisc(url, size, response.headers.get('x-disc-chunks'));
           begin('/disc/disc.iso');
           return undefined;
         }
@@ -1646,6 +1875,7 @@
       if (!file) {
         return;
       }
+      Module.twinsanityDiscPicked = true;
 
       play.disabled = true;
       status.textContent = 'Reading the disc…';
@@ -2200,6 +2430,68 @@
     document.getElementById('touch-send').addEventListener('click', sendLog);
   })();
 </script>
-{{{ SCRIPT }}}
+<!-- The module's script, as the link writes it (game.js), kept inert: the loader below picks the build. A browser with JSPI
+     (WebAssembly.Suspending and WebAssembly.promising) runs game-jspi.js, whose disc reads suspend the game's stack while the
+     page fetches the bytes; any other (Safari, an older browser) runs game.js, whose reads are synchronous requests. ?nojspi
+     runs game.js anyway, to compare the two -->
+<template id="module-script">{{{ SCRIPT }}}</template>
+<script>
+  (function () {
+    var written = document.getElementById('module-script').content.querySelector('script');
+    var source = written && written.getAttribute('src');
+    var supported = typeof WebAssembly === 'object' && typeof WebAssembly.Suspending === 'function' &&
+                    typeof WebAssembly.promising === 'function';
+    var refused = /[?&]nojspi\b/.test(location.search);
+    function load(url, fallback) {
+      var script = document.createElement('script');
+      script.async = true;
+      script.src = url;
+      if (fallback) {
+        // A site that has the page and not the JSPI build (an older deploy) still runs
+        script.onerror = function () {
+          if (Module.twinsanityThreaded) {
+            // A site without the threaded build: the JSPI one, and the plain one after it
+            Module.twinsanityThreaded = false;
+            report('web: ' + url + ' did not load, running ' + fallback + ' (threads off)');
+            load(fallback, source);
+            return;
+          }
+          Module.twinsanityJspi = false;
+          report('web: ' + url + ' did not load, running ' + fallback + ' (JSPI off)');
+          load(fallback, null);
+        };
+      }
+      document.body.appendChild(script);
+    }
+    if (!source) {
+      // An inline module (a SINGLE_FILE link) has no second build to choose
+      report('web: JSPI off (one inline build)');
+      var inline = document.createElement('script');
+      inline.textContent = written ? written.textContent : '';
+      document.body.appendChild(inline);
+      return;
+    }
+    // The threaded build: JSPI's, over shared memory, with the sound mixed on the browser's audio thread rather than on the
+    // page's, where the game and its drawing run. It needs a cross-origin isolated page (coi-sw.js above) and an audio worklet
+    var threaded = supported && !refused && self.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function' &&
+                   typeof AudioWorkletNode === 'function' && !/[?&]nomt\b/.test(location.search);
+    if (threaded) {
+      var mt = source.replace(/\.js$/, '-mt.js');
+      report('web: threads on (' + mt + '): the sound mixes on the audio thread, JSPI on');
+      Module.twinsanityJspi = true;
+      Module.twinsanityThreaded = true;
+      load(mt, source.replace(/\.js$/, '-jspi.js'));
+    } else if (supported && !refused) {
+      var jspi = source.replace(/\.js$/, '-jspi.js');
+      report('web: JSPI on (' + jspi + '): disc reads suspend the game instead of blocking the page');
+      Module.twinsanityJspi = true;
+      load(jspi, source);
+    } else {
+      report('web: JSPI off (' + source + (refused ? ', ?nojspi' : ', the browser has no WebAssembly.Suspending') +
+             '): disc reads are synchronous requests');
+      load(source, null);
+    }
+  })();
+</script>
 </body>
 </html>

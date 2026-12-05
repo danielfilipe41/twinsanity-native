@@ -7,6 +7,7 @@
 #include "display_sdl.h"
 
 #include "platform/discverify.h"
+#include "platform/files.h"
 #include "platform/gamedata.h"
 #include "platform/mods.h"
 #include "platform/retaildata.h"
@@ -28,6 +29,15 @@ void InstallCrashLog();
 int main(int argc, char** argv)
 {
     InstallCrashLog();
+#if defined(__EMSCRIPTEN__)
+    // The page's JSPI build reports Asyncify to SDL (emscripten_has_asyncify), and SDL would then yield to the browser in
+    // emscripten_sleep at every buffer swap and delay: a suspension a frame for nothing, since the browser drives the frames
+    // here. Only the disc's reads suspend (web/disc_library.js)
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_ASYNCIFY, "0");
+    // The start-up runs inside main, which the JSPI build enters through WebAssembly.promising: its disc reads may suspend
+    // (the synchronous build never asks the page to, so this changes nothing there). Main turns it off for the frames
+    Platform::Files::SetReadsMaySuspend(true);
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD))
     {
         std::fprintf(stderr, "sdl3: SDL_Init failed: %s\n", SDL_GetError());

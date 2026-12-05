@@ -1699,6 +1699,11 @@ s32 Platform::Files::ReadAt(s32 file, u32 offset, void* buffer, s32 size)
     return static_cast<s32>(std::fread(buffer, 1, static_cast<size_t>(size), handle->stream));
 }
 
+void Platform::Files::SetReadsMaySuspend(bool maySuspend)
+{
+    Platform::Iso9660::SetReadsMaySuspend(maySuspend);
+}
+
 bool Platform::Files::ImageRange(s32 file, u32 offset, u32 size, u32* imageOffset)
 {
     if (!g_ImageRoot || imageOffset == nullptr)

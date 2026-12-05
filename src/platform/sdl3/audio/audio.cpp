@@ -27,6 +27,14 @@ constexpr s32 MixChannels = 2;
 constexpr s32 MixFrames = 1024;
 
 SDL_AudioStream* g_AudioStream = nullptr;
+
+#if defined(__EMSCRIPTEN__)
+// The web's lock: the game's thread (the page's) is the only one that waits for it, and it may take it again while it holds it, as
+// SDL's mutex lets it. The audio worklet's thread, where the threaded page mixes, only ever tries it (WorkletRender): the browser's
+// audio thread must not wait, and a pthread mutex would park it on a futex there. Owner 0 is free, 1 the page, 2 the worklet
+std::atomic<u32> g_AudioOwner{0};
+u32 g_AudioDepth = 0;
+#else
 SDL_Mutex* g_AudioLock = nullptr;
 
 SDL_Mutex* AudioLock()
@@ -38,9 +46,36 @@ SDL_Mutex* AudioLock()
 
     return g_AudioLock;
 }
+#endif
 
 } // namespace
 
+#if defined(__EMSCRIPTEN__)
+void SdlAudio::LockAudio()
+{
+    if (g_AudioOwner.load(std::memory_order_relaxed) == 1u)
+    {
+        g_AudioDepth++;
+        return;
+    }
+
+    u32 expected = 0;
+    while (!g_AudioOwner.compare_exchange_weak(expected, 1u, std::memory_order_acquire, std::memory_order_relaxed))
+    {
+        // The worklet holds it for one mix of a few hundred frames at most
+        expected = 0;
+    }
+    g_AudioDepth = 1;
+}
+
+void SdlAudio::UnlockAudio()
+{
+    if (--g_AudioDepth == 0)
+    {
+        g_AudioOwner.store(0, std::memory_order_release);
+    }
+}
+#else
 void SdlAudio::LockAudio()
 {
     SDL_LockMutex(AudioLock());
@@ -50,6 +85,7 @@ void SdlAudio::UnlockAudio()
 {
     SDL_UnlockMutex(AudioLock());
 }
+#endif
 
 namespace
 {
@@ -149,12 +185,39 @@ void SDLCALL FeedAudio(void* userdata, SDL_AudioStream* stream, int additional, 
     }
 }
 
+bool g_WorkletAudio = false;
+
+#if defined(__EMSCRIPTEN__)
+// The worklet's own ring of mixed frames: only the worklet's thread reads or writes it, so it needs no lock. RingFrames is a power
+// of two; WorkletAhead is how far ahead of the browser it keeps (about 21 ms at 48 kHz, on top of the browser's own block), and
+// WorkletChunk how much one go at the module mixes
+constexpr u32 RingFrames = 4096;
+constexpr u32 WorkletAhead = 1024;
+constexpr u32 WorkletChunk = 256;
+s16 g_Ring[RingFrames * 2];
+u32 g_RingRead = 0;
+u32 g_RingWrite = 0;
+#endif
+
 bool StartAudio()
 {
-    if (g_AudioStream != nullptr)
+    if (g_AudioStream != nullptr || g_WorkletAudio)
     {
         return true;
     }
+
+#if defined(__EMSCRIPTEN__)
+    // The threaded page mixes on the browser's audio thread rather than in SDL's callback on the page's. The module and the
+    // processor are made here first: their constructors are not safe to run for the first time on the worklet's thread
+    Module();
+    SoundProcessor();
+    if (SdlAudio::WebWorkletStart(MixRate))
+    {
+        g_WorkletAudio = true;
+        std::fprintf(stderr, "sdl3: sound on the audio worklet's thread, %d Hz, %d channels\n", MixRate, MixChannels);
+        return true;
+    }
+#endif
 
     SDL_AudioSpec spec;
     spec.format = SDL_AUDIO_S16;
@@ -576,3 +639,57 @@ void Platform::Audio::StopMusic(s32 channel)
     Module().StopMusic(channel);
     UnlockAudio();
 }
+
+#if defined(__EMSCRIPTEN__)
+// The page's builds without the worklet (web/audio_worklet.cpp is linked into the threaded one only) answer no here and play
+// through SDL's device
+__attribute__((weak)) bool SdlAudio::WebWorkletStart(s32 rate)
+{
+    (void)rate;
+    return false;
+}
+
+void SdlAudio::WorkletRender(f32* left, f32* right, u32 frames)
+{
+    // Mix ahead while the module is free. Only ever tried: the game's thread holds it while it drives the module, and the audio
+    // thread waits for nobody -- what is already in the ring plays meanwhile
+    while (g_RingWrite - g_RingRead < WorkletAhead + frames)
+    {
+        u32 expected = 0;
+        if (!g_AudioOwner.compare_exchange_strong(expected, 2u, std::memory_order_acquire, std::memory_order_relaxed))
+        {
+            break;
+        }
+
+        s16 mixed[WorkletChunk * 2];
+        Module().Mix(mixed, WorkletChunk);
+        MixMoviePcm(mixed, WorkletChunk);
+        g_AudioOwner.store(0, std::memory_order_release);
+
+        for (u32 frame = 0; frame < WorkletChunk; frame++)
+        {
+            const u32 at = (g_RingWrite + frame) & (RingFrames - 1);
+            g_Ring[at * 2] = mixed[frame * 2];
+            g_Ring[at * 2 + 1] = mixed[frame * 2 + 1];
+        }
+        g_RingWrite += WorkletChunk;
+    }
+
+    constexpr f32 Scale = 1.0f / 32768.0f;
+    for (u32 frame = 0; frame < frames; frame++)
+    {
+        if (g_RingRead == g_RingWrite)
+        {
+            // Run dry (the game held the module through all of it): silence until it lets go
+            left[frame] = 0.0f;
+            right[frame] = 0.0f;
+            continue;
+        }
+
+        const u32 at = g_RingRead & (RingFrames - 1);
+        left[frame] = static_cast<f32>(g_Ring[at * 2]) * Scale;
+        right[frame] = static_cast<f32>(g_Ring[at * 2 + 1]) * Scale;
+        g_RingRead++;
+    }
+}
+#endif

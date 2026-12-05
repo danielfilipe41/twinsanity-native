@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <thread>
@@ -189,6 +190,46 @@ std::unordered_map<const GameTexture*, u32> g_texturePins;
 // The textures whose resource died while a quarantined material still named them: their bytes and their upload are kept
 std::vector<GameTexture*> g_freedTextures;
 
+// A direct-mapped front cache over g_freedByHost for TouchFreedMaterial, which every draw asks and which mostly finds nothing (a
+// live material is not quarantined). A slot remembers the answer for one host pointer, present or absent, so the hash is skipped
+// for a repeat. Every write to g_freedByHost goes through the two helpers below, which keep the slot of the key they touch
+// exact: FreedByHostSet (DeleteMaterial's push) records the new iterator, FreedByHostErase (the quarantine's release) records
+// absence, and the list's iterators are stable across splice, so a recorded one stays valid until its entry is erased
+constexpr size_t FreedFrontSlots = 2048;
+struct FreedFrontSlot
+{
+    const void* host;
+    std::list<FreedMaterial>::iterator at;
+    bool known;
+    bool present;
+};
+FreedFrontSlot g_freedFront[FreedFrontSlots];
+
+inline FreedFrontSlot& FreedFrontOf(const void* host)
+{
+    const size_t address = reinterpret_cast<size_t>(host);
+    return g_freedFront[((address >> 4) ^ (address >> 14)) & (FreedFrontSlots - 1)];
+}
+
+void FreedByHostSet(const void* host, std::list<FreedMaterial>::iterator at)
+{
+    g_freedByHost[host] = at;
+    FreedFrontSlot& slot = FreedFrontOf(host);
+    slot.host = host;
+    slot.at = at;
+    slot.known = true;
+    slot.present = true;
+}
+
+void FreedByHostErase(const void* host)
+{
+    g_freedByHost.erase(host);
+    FreedFrontSlot& slot = FreedFrontOf(host);
+    slot.host = host;
+    slot.known = true;
+    slot.present = false;
+}
+
 bool TexturePinned(const GameTexture* texture)
 {
     const auto found = g_texturePins.find(texture);
@@ -235,7 +276,7 @@ void ReleaseOldestFreedMaterial()
 
     FreedMaterial freed = g_freedMaterials.front();
     g_freedMaterials.pop_front();
-    g_freedByHost.erase(freed.host);
+    FreedByHostErase(freed.host);
     if (freed.texture != nullptr)
     {
         const auto pin = g_texturePins.find(freed.texture);
@@ -1598,7 +1639,10 @@ struct MaterialDrawPasses
 
 MaterialDrawPasses MaterialDrawPassesOf(const Platform::Graphics::HostMaterial* material, u64 baseState)
 {
-    MaterialDrawPasses passes = {};
+    // Only the first count entries are ever read, and each is written whole below: zeroing the 8-entry arrays was ~260 bytes
+    // cleared per submodel drawn, every frame
+    MaterialDrawPasses passes;
+    passes.count = 0;
     const u32 shaders = material != nullptr && material->passCount != 0 ? material->passCount : 1;
     for (u32 shader = 0; shader < shaders; shader++)
     {
@@ -2312,10 +2356,23 @@ void Platform::Graphics::TouchFreedMaterial(const void* host)
         return;
     }
 
-    const auto found = g_freedByHost.find(host);
-    if (found != g_freedByHost.end())
+    FreedFrontSlot& slot = FreedFrontOf(host);
+    if (!slot.known || slot.host != host)
     {
-        g_freedMaterials.splice(g_freedMaterials.end(), g_freedMaterials, found->second);
+        const auto found = g_freedByHost.find(host);
+        slot.host = host;
+        slot.known = true;
+        slot.present = found != g_freedByHost.end();
+        if (slot.present)
+        {
+            slot.at = found->second;
+        }
+    }
+
+    // Already the most recently drawn: the splice would change nothing
+    if (slot.present && slot.at != std::prev(g_freedMaterials.end()))
+    {
+        g_freedMaterials.splice(g_freedMaterials.end(), g_freedMaterials, slot.at);
     }
 }
 
@@ -2460,7 +2517,7 @@ void Platform::Graphics::DeleteMaterial(MaterialResource* material)
     freed.host = host;
     freed.texture = texture;
     g_freedMaterials.push_back(freed);
-    g_freedByHost[host] = std::prev(g_freedMaterials.end());
+    FreedByHostSet(host, std::prev(g_freedMaterials.end()));
     if (texture != nullptr)
     {
         g_texturePins[texture]++;

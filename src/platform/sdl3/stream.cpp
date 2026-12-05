@@ -172,8 +172,10 @@ void Work(ReadJob* job)
 #if defined(__EMSCRIPTEN__)
 // The page's chunk cache, asked for a read's bytes: it copies them where they were asked for and answers how many. The copy is
 // all or nothing -- 0 means a chunk the range needs is not held -- so a destination is never left half written
+// EM_JS hands every 32-bit argument to JavaScript as a signed number, so the unsigned ones are made so again (>>> 0): an
+// offset past 2 GB (a full disc's movies and last files) would otherwise arrive negative and name a chunk that does not exist
 EM_JS(s32, CopyCached, (u32 offset, u32 size, void* destination), {
-    return Module.twinsanityCopyCached ? Module.twinsanityCopyCached(offset, size, destination) : 0;
+    return Module.twinsanityCopyCached ? Module.twinsanityCopyCached(offset >>> 0, size >>> 0, destination >>> 0) : 0;
 });
 
 // Hands a read to the page, which fetches the chunks it needs and calls HostReadDone once they are held. Answers -1 when the
@@ -182,7 +184,7 @@ EM_JS(s32, ReadInto, (s32 channel, u32 generation, u32 offset, u32 size), {
     if (!Module.twinsanityReadInto) {
         return -1;
     }
-    Module.twinsanityReadInto(channel, generation, offset, size);
+    Module.twinsanityReadInto(channel, generation, offset >>> 0, size >>> 0);
     return 0;
 });
 
@@ -316,7 +318,7 @@ void Submit(s32 channel, ReadJob job)
 
     const u32 size = job.size;
     u32 imageOffset = 0;
-    if (!job.soundBank && Platform::Files::ImageRange(job.file, job.offset, size, &imageOffset))
+    if (!job.soundBank && Platform::Files::ImageRange(job.descriptor, job.offset, size, &imageOffset))
     {
         job.imageOffset = imageOffset;
         job.image = true;

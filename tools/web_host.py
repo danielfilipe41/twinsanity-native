@@ -19,7 +19,11 @@ import argparse
 import gzip
 import mimetypes
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
+import zlib
+from collections import OrderedDict
 from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,14 +53,205 @@ COMPRESSIBLE = {".html", ".js", ".mjs", ".wasm", ".css", ".json"}
 # (Content-Encoding, sibling suffix), in the order preferred
 CODINGS = (("br", ".br"), ("gzip", ".gz"))
 
+# The chunk endpoint: GET /disc.chunks/<index>?size=<bytes>&v=<image identity> answers bytes [index*size, (index+1)*size) of
+# the image, gzipped when the client takes it. A phone on the player's Wi-Fi is limited by bytes, and the level archives
+# (.BD) compress about 2.4x at 256 KB granularity. Only gzip/deflate are offered by browsers over plain HTTP (br and zstd
+# need HTTPS), so it is gzip; the browser inflates it before the page sees the bytes
+CHUNK_PATH = "/disc.chunks/"
+# Level 2: on 256 KB chunks with something to compress it keeps 96% of level 6's ratio (2.38x against 2.47x) for two thirds
+# of the time (1.66 ms against 2.47 ms a chunk). The time is a cold chunk's wait at the page, which reads synchronously
+CHUNK_LEVEL = 2
+# The chunks after a requested one, compressed in the background: a load reads the image mostly in order, so the page's
+# next request finds its chunk already packed and pays no compression. Only the host's time is spent ahead -- nothing is
+# sent that the page did not ask for
+CHUNK_AHEAD = 4
+CHUNK_MIN_SIZE = 4096
+CHUNK_MAX_SIZE = 8 << 20
+# A chunk that gzip leaves at 95% or more of its size is sent plain: the client's inflate would cost more than it saves
+CHUNK_INCOMPRESSIBLE = 0.95
+CHUNK_CACHE_BYTES = 128 << 20
+
+
+class ChunkCache:
+    """Compressed chunks, least recently used dropped past a byte budget. Thread-safe: the server is threaded. A chunk
+    that did not compress is remembered as None (a tiny entry), so it is not compressed again."""
+
+    def __init__(self, budget: int):
+        self.budget = budget
+        self.used = 0
+        self.entries = OrderedDict()
+        self.lock = threading.Lock()
+
+    def Get(self, key):
+        """(found, value): value is the gzip body, or None for a chunk that is sent plain."""
+        with self.lock:
+            if key not in self.entries:
+                return False, None
+            self.entries.move_to_end(key)
+            return True, self.entries[key]
+
+    def Put(self, key, value) -> None:
+        with self.lock:
+            if key in self.entries:
+                return
+            self.entries[key] = value
+            self.used += len(value) if value else 64
+            while self.used > self.budget and len(self.entries) > 1:
+                _, old = self.entries.popitem(last=False)
+                self.used -= len(old) if old else 64
+
+
+def GzipChunk(raw: bytes) -> bytes:
+    compressor = zlib.compressobj(CHUNK_LEVEL, zlib.DEFLATED, 31)
+    return compressor.compress(raw) + compressor.flush()
+
+
+def PackChunk(image: Path, start: int, length: int):
+    """(raw bytes, gzip body or None when the chunk is sent plain)."""
+    with open(image, "rb") as file:
+        file.seek(start)
+        raw = file.read(length)
+    packed = GzipChunk(raw)
+    return raw, (packed if len(packed) < length * CHUNK_INCOMPRESSIBLE else None)
+
+
+# The background packer (CHUNK_AHEAD): zlib lets go of the GIL while it compresses, so two workers run beside the request
+# threads. A chunk already cached or already being packed is not queued again
+CHUNK_PACKER = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chunk-pack")
+# The chunks being packed, each with the event its packer sets when done: a request for one of them waits on it rather than
+# compressing the same bytes a second time
+CHUNK_PACKING = {}
+CHUNK_PACKING_LOCK = threading.Lock()
+
+
+def AwaitPacking(cache, key):
+    """(found, value) once a background pack of key has landed, or (False, None) when none is running."""
+    with CHUNK_PACKING_LOCK:
+        done = CHUNK_PACKING.get(key)
+    if done is None or not done.wait(2.0):
+        return False, None
+    return cache.Get(key)
+
+
+def PackAhead(cache, image: Path, identity: str, index: int, chunk_size: int, image_size: int) -> None:
+    for ahead in range(index + 1, index + 1 + CHUNK_AHEAD):
+        start = ahead * chunk_size
+        if start >= image_size:
+            return
+        key = (identity, ahead, chunk_size)
+        with CHUNK_PACKING_LOCK:
+            if key in CHUNK_PACKING or cache.Get(key)[0]:
+                continue
+            CHUNK_PACKING[key] = threading.Event()
+
+        def Pack(key=key, start=start, length=min(chunk_size, image_size - start)):
+            try:
+                cache.Put(key, PackChunk(image, start, length)[1])
+            finally:
+                with CHUNK_PACKING_LOCK:
+                    CHUNK_PACKING.pop(key).set()
+
+        CHUNK_PACKER.submit(Pack)
+
 
 class Handler(BaseHTTPRequestHandler):
     # HTTP/1.1, so a connection is reused: the page asks for the disc a 2 MB chunk at a time, and under HTTP/1.0 every one
     # of those paid a fresh connection's handshake (the transport bench read 4.5 ms/MB of it). Keep-alive is also what any
     # real host of this page does, so a local run matches one
     protocol_version = "HTTP/1.1"
+    # TCP_NODELAY: a response goes out as its headers and then its body, and with Nagle on the body's segment waits for the
+    # ACK of the headers', which the client delays up to 40 ms. A disc read is a synchronous request per chunk, so those
+    # 40 ms were whole stalls of the game's frame (measured: 41-47 ms spikes in back-to-back chunk requests, gone with this)
+    disable_nagle_algorithm = True
+
+    def end_headers(self):
+        # Cross-origin isolation on every answer, so the page can run its threaded build (game-mt.js) here without the service
+        # worker (web/coi-sw.js) that a host sending no headers of its own needs
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
     root = DEFAULT_ROOT
     image = None
+    chunk_cache = ChunkCache(CHUNK_CACHE_BYTES)
+
+    def Identity(self) -> str:
+        """What names this image's bytes: the page puts it in every chunk URL, so a chunk may be cached forever."""
+        stat = self.image.stat()
+        return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+
+    def RespondChunk(self, body: bool) -> bool:
+        """Answers /disc.chunks/<index>?size=N&v=ID. Returns False when the path is not a chunk request."""
+        split = urllib.parse.urlsplit(self.path)
+        if not split.path.startswith(CHUNK_PATH):
+            return False
+        query = urllib.parse.parse_qs(split.query)
+        try:
+            index = int(split.path[len(CHUNK_PATH):])
+            chunk_size = int(query["size"][0])
+        except (ValueError, KeyError, IndexError):
+            self.send_error(400)
+            return True
+        if self.image is None or index < 0 or not CHUNK_MIN_SIZE <= chunk_size <= CHUNK_MAX_SIZE:
+            self.send_error(404 if self.image is None else 400)
+            return True
+        identity = self.Identity()
+        if query.get("v", [identity])[0] != identity:
+            # The image changed under a page that is still open: its URL names bytes that are gone
+            self.send_error(404)
+            return True
+        image_size = self.image.stat().st_size
+        start = index * chunk_size
+        if start >= image_size:
+            self.send_error(416)
+            return True
+        length = min(chunk_size, image_size - start)
+        gzip_ok = self.Accepts("gzip")
+        key = (identity, index, chunk_size)
+        etag = f'"{identity}-{index}-{chunk_size}{"-gz" if gzip_ok else ""}"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "max-age=31536000, immutable")
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return True
+        raw = None
+        payload = None
+        if gzip_ok:
+            found, payload = self.chunk_cache.Get(key)
+            if not found:
+                found, payload = AwaitPacking(self.chunk_cache, key)
+            if not found:
+                raw, payload = PackChunk(self.image, start, length)
+                self.chunk_cache.Put(key, payload)
+            PackAhead(self.chunk_cache, self.image, identity, index, chunk_size, image_size)
+        if payload is None:
+            if raw is None:
+                with open(self.image, "rb") as file:
+                    file.seek(start)
+                    raw = file.read(length)
+            payload = raw
+            coding = None
+        else:
+            coding = "gzip"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        if coding:
+            self.send_header("Content-Encoding", coding)
+        self.send_header("Content-Length", str(len(payload)))
+        # The encoded size, for the page's log: Content-Length of an encoded response is not reliably exposed to it
+        self.send_header("X-Chunk-Encoded-Length", str(len(payload)))
+        self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Cache-Control", "max-age=31536000, immutable")
+        self.end_headers()
+        if body:
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        return True
 
     def ContentType(self, path: Path) -> str:
         return TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -126,6 +321,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(end - start + 1))
         elif status == 200:
             self.send_header("Content-Length", str(size))
+        if self.image is not None and path == self.image:
+            # The page reads this to learn that /disc.chunks/ answers for this image, and what to key its URLs by
+            self.send_header("X-Disc-Chunks", self.Identity())
         if path.suffix.lower() in UNCACHED:
             self.send_header("Cache-Control", "no-cache")
         # ?nostore=1 asks for a response the browser may not keep: the page's transport bench compares a request whose
@@ -158,6 +356,8 @@ class Handler(BaseHTTPRequestHandler):
         return (start, end)
 
     def Respond(self, body: bool):
+        if self.RespondChunk(body):
+            return
         path = self.Resolve()
         if path is None:
             self.send_error(404)
@@ -286,7 +486,7 @@ def main() -> int:
     shown = "localhost" if args.bind in ("127.0.0.1", "0.0.0.0") else args.bind
     print(f"serving {root}")
     if handler.image is not None:
-        print(f"disc: {handler.image} ({handler.image.stat().st_size // 1048576} MB), read with Range requests as the game asks")
+        print(f"disc: {handler.image} ({handler.image.stat().st_size // 1048576} MB), read with Range requests as the game asks, or as gzipped chunks from {CHUNK_PATH}")
     else:
         print("disc: none yet -- put disc.iso/disc.bin beside the page, or pass --iso, to skip the picker")
     print(f"play at http://{shown}:{args.port}/game.html")

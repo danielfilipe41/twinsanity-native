@@ -28,4 +28,13 @@ void MoviePcmStop();
 // Lock/unlock the audio mutex for manual synchronization (stream.cpp bypasses Platform::Audio and calls module directly)
 void LockAudio();
 void UnlockAudio();
+
+// The web's audio worklet (web/audio_worklet.cpp, linked into the threaded page only): starts the browser's audio thread with
+// the module's mix behind it, and says whether it did. Every other build has the weak answer in audio.cpp, false, and plays
+// through SDL's device as before
+bool WebWorkletStart(s32 rate);
+// What the worklet's thread renders, one block of `frames` into the two planar channels. It mixes ahead into a ring of its own
+// whenever the game is not holding the module (it never waits for it: a busy module is a block of what was mixed before, or
+// silence), so the browser's audio thread is never parked behind the game's
+void WorkletRender(f32* left, f32* right, u32 frames);
 }

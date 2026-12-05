@@ -600,11 +600,22 @@ Platform::Saves::Operation Platform::Saves::Update(s32 port, s32 slot, StorageIn
 {
     (void)port;
     (void)slot;
+    // The game polls the card every frame, and the free space is a statvfs: a system call natively and, on the web, a trip
+    // through the page's file system and a string conversion each frame (seen in the web profile). It only changes when a
+    // save writes or something outside the game frees or fills the disk, so it is asked again after an operation ran and
+    // otherwise every few seconds of polling
+    constexpr u32 FreeSpacePolls = 300;
+    static u32 pollsSinceFreeSpace = FreeSpacePolls;
     if (g_Operation != Operation::None)
     {
         RunQueued();
+        pollsSinceFreeSpace = FreeSpacePolls;
     }
-    g_Info.freeKilobytes = FreeKilobytes();
+    if (++pollsSinceFreeSpace >= FreeSpacePolls)
+    {
+        pollsSinceFreeSpace = 0;
+        g_Info.freeKilobytes = FreeKilobytes();
+    }
     g_Info.formatted = 1;
     if (info != nullptr)
     {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The page as a site: the files GitHub Pages serves.
 
-The web build writes build/web/game.html, game.js and game.wasm, and copies the page's own font (Montserrat, SIL OFL) and
+The web build writes build/web/game.html, game.js and game.wasm (and game-jspi.js and game-jspi.wasm, its JSPI build), and copies the page's own font (Montserrat, SIL OFL) and
 its licence beside them; a site is those, with game.html as index.html. The disc is never one of them: the page reads the player's own image (the picker, or a drag and drop) or the one the site
 hosts, and the repository carries neither the image nor SLES_525.68. The files are listed by name rather than copied with
 a glob because a disc image is often sitting beside the build (build/web/pal.iso, a symlink to the real one), and a glob
@@ -23,6 +23,11 @@ SITE = HERE / "build" / "site"
 
 # What is on the site, and where each file comes from: nothing else is ever copied
 FILES = {"index.html": "game.html", "game.js": "game.js", "game.wasm": "game.wasm",
+         # The JSPI build of the same page (configure.py), which the page loads where the browser has JSPI
+         "game-jspi.js": "game-jspi.js", "game-jspi.wasm": "game-jspi.wasm",
+         # The threaded build (shared memory, the sound mixed on the audio worklet's thread), which the page loads when it
+         # is cross-origin isolated, and the service worker that makes it so on a host that sends no headers (GitHub Pages)
+         "game-mt.js": "game-mt.js", "game-mt.wasm": "game-mt.wasm", "coi-sw.js": "coi-sw.js",
          "montserrat.woff2": "montserrat.woff2", "OFL.txt": "OFL.txt"}
 BRANCH = "gh-pages"
 # GitHub Pages refuses a file over 100 MB and a site over 1 GB; this build is ~4.7 MB, so anything near that is not it

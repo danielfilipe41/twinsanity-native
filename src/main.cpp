@@ -107,30 +107,36 @@ extern "C"
 
 namespace
 {
-// One display frame: the picture's boundary, then either a step of the game or (on the hosts, between two steps) a redraw of
-// the last step eased towards the next. The console's frame is its field, so there it is one step a call. Returns whether the
-// run is still going
-bool GameFrame(GameContext* context, bool& drawn)
+// One display frame, in two halves: the picture's boundary and (when one is due) a step of the game, then the frame's drawing
+// -- the step's own picture, or (on the hosts, between two steps) a redraw of the last step eased towards the next. The
+// console's frame is its field, so there it is one step a call. The web's JSPI build runs the halves apart: the step on a
+// stack that may suspend on a disc read, the drawing (all of it calls into the browser's WebGPU) on the page's own, where a
+// call out to JavaScript costs less (main.cpp HostWebStepAsync)
+struct FramePlan
 {
+    // Whether the step ran, so the drawing is its picture rather than a redraw
+    bool stepped = false;
+    bool playingMovie = false;
+#ifndef __mips__
+    double present = 0.0;
+    double logic = 0.0;
+#endif
+};
+
+FramePlan GameFrameStep(GameContext* context, bool& drawn)
+{
+    FramePlan plan;
 #ifndef __mips__
     const std::chrono::steady_clock::time_point frameStart = std::chrono::steady_clock::now();
 #endif
     Platform::Graphics::WaitVSync();
-    const bool playingMovie = IsPlayingMovie(G_GameMovieController);
+    plan.playingMovie = IsPlayingMovie(G_GameMovieController);
 
 #ifndef __mips__
-    const double present = PhaseMs(frameStart);
+    plan.present = PhaseMs(frameStart);
     if (!Platform::Time::LogicStepDue())
     {
-        double redraw = 0.0;
-        if (drawn && !playingMovie)
-        {
-            const std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
-            HostRedrawFrame(Platform::Time::LogicAlpha());
-            redraw = PhaseMs(at);
-        }
-        CountFrame(0.0, 0.0, present, redraw);
-        return g_GameState != GameStateQuitting;
+        return plan;
     }
 
     Platform::Time::AdvanceFrame();
@@ -152,18 +158,48 @@ bool GameFrame(GameContext* context, bool& drawn)
 #ifndef __mips__
     const std::chrono::steady_clock::time_point stepStart = std::chrono::steady_clock::now();
 #endif
-    context->BeginFrame(playingMovie);
-    context->Update(playingMovie);
-    context->EndFrame(playingMovie);
+    context->BeginFrame(plan.playingMovie);
+    context->Update(plan.playingMovie);
+    context->EndFrame(plan.playingMovie);
 #ifndef __mips__
-    const double logic = PhaseMs(stepStart);
-    const std::chrono::steady_clock::time_point drawStart = std::chrono::steady_clock::now();
+    plan.logic = PhaseMs(stepStart);
 #endif
-    context->Render(playingMovie);
+    plan.stepped = true;
+    return plan;
+}
+
+// Returns whether the run is still going
+bool GameFrameDraw(GameContext* context, const FramePlan& plan, bool drawn)
+{
 #ifndef __mips__
-    CountFrame(logic, PhaseMs(drawStart), present, 0.0);
+    if (!plan.stepped)
+    {
+        double redraw = 0.0;
+        if (drawn && !plan.playingMovie)
+        {
+            const std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+            HostRedrawFrame(Platform::Time::LogicAlpha());
+            redraw = PhaseMs(at);
+        }
+        CountFrame(0.0, 0.0, plan.present, redraw);
+        return g_GameState != GameStateQuitting;
+    }
+
+    const std::chrono::steady_clock::time_point drawStart = std::chrono::steady_clock::now();
+#else
+    (void)drawn;
+#endif
+    context->Render(plan.playingMovie);
+#ifndef __mips__
+    CountFrame(plan.logic, PhaseMs(drawStart), plan.present, 0.0);
 #endif
     return g_GameState != GameStateQuitting;
+}
+
+bool GameFrame(GameContext* context, bool& drawn)
+{
+    const FramePlan plan = GameFrameStep(context, drawn);
+    return GameFrameDraw(context, plan, drawn);
 }
 }
 
@@ -175,22 +211,69 @@ namespace
 GameContext* g_WebContext = nullptr;
 bool g_WebDrawn = false;
 
-// The page's frame: the browser calls back once a display frame, because the run cannot be left blocking in a loop there
-void WebFrame()
+// A page's frame is one the browser calls back: saying so now and then is how a run's log shows it is drawing rather than
+// stopped in its start-up
+void CountWebFrame()
 {
-    // A page's frame is one the browser calls back: saying so now and then is how a run's log shows it is drawing rather
-    // than stopped in its start-up
     static u32 frames = 0;
     if (frames % 120 == 0)
     {
         std::fprintf(stderr, "web: frame %u\n", frames);
     }
     frames++;
+}
 
-    if (!GameFrame(g_WebContext, g_WebDrawn))
+void EndWebFrame(bool running)
+{
+    if (!running)
     {
         emscripten_cancel_main_loop();
     }
+}
+
+// The JSPI build's frame, between its two halves (HostWebStepAsync and HostWebDraw)
+FramePlan g_WebPlan;
+}
+
+// web/disc_library.js: whether this link is the JSPI one (a disc read may suspend the frame), and the call that runs a frame
+// that way. The same objects link both builds, so the choice is made when the run starts, not compiled
+extern "C" int twinsanity_jspi(void);
+extern "C" void twinsanity_frame_start(void);
+
+// The JSPI build's step, entered through WebAssembly.promising (configure.py's JSPI_EXPORTS): a disc read the page does not
+// hold yet suspends this stack and the browser goes on, instead of a synchronous request blocking the page. Called from the
+// page only (twinsanity_frame_start), which keeps a second frame out while this one is suspended and then draws it with
+// HostWebDraw. The drawing is kept off this stack: Firefox measured it ~10% slower there (its calls out to WebGPU)
+extern "C" EMSCRIPTEN_KEEPALIVE void HostWebStepAsync()
+{
+    CountWebFrame();
+    Platform::Files::SetReadsMaySuspend(true);
+    g_WebPlan = GameFrameStep(g_WebContext, g_WebDrawn);
+    Platform::Files::SetReadsMaySuspend(false);
+}
+
+// The step's picture, on the page's own stack. A disc read here does not suspend: it blocks, as the synchronous build's do
+extern "C" EMSCRIPTEN_KEEPALIVE void HostWebDraw()
+{
+    EndWebFrame(GameFrameDraw(g_WebContext, g_WebPlan, g_WebDrawn));
+}
+
+namespace
+{
+bool g_WebAsyncFrames = false;
+
+// The page's frame: the browser calls back once a display frame, because the run cannot be left blocking in a loop there.
+// Emscripten's main loop calls this from JavaScript through the function table, which is not a stack JSPI can suspend, so the
+// JSPI build hands the frame to the promising export instead
+void WebFrame()
+{
+    if (g_WebAsyncFrames)
+    {
+        twinsanity_frame_start();
+        return;
+    }
+    CountWebFrame();
+    EndWebFrame(GameFrame(g_WebContext, g_WebDrawn));
 }
 }
 #endif
@@ -242,6 +325,9 @@ extern "C" int Main(u32 argc, char** argv)
     std::fprintf(stderr, "web: start-up done, the browser drives the frames\n");
     g_WebContext = context;
     g_WebDrawn = false;
+    g_WebAsyncFrames = twinsanity_jspi() != 0;
+    // The rest of the run's reads are the frames', and only the step's stack may suspend (HostWebStepAsync)
+    Platform::Files::SetReadsMaySuspend(false);
     emscripten_set_main_loop(WebFrame, 0, true);
     return 0;
 #else

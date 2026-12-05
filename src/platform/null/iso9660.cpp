@@ -24,6 +24,15 @@
 #define ISO_SEEK(file, offset) fseeko((file), static_cast<off_t>(offset), SEEK_SET)
 #endif
 
+#if defined(__EMSCRIPTEN__)
+// web/disc_library.js: the page's own reads of the image it streams (web/shell.html's discFilesystem). Both builds link them;
+// only the JSPI one answers twinsanity_disc_async, and there twinsanity_disc_read suspends the wasm stack while the page
+// fetches the chunks a read needs, where the file system's read below would block the page on a synchronous request
+extern "C" int twinsanity_disc_async(void);
+extern "C" int twinsanity_disc_copy(double offset, int size, void* destination);
+extern "C" int twinsanity_disc_read(double offset, int size, void* destination);
+#endif
+
 namespace
 {
 constexpr u32 SectorSize = 2048;
@@ -44,6 +53,12 @@ u32 g_Sectors = 0;
 char g_VolumeId[33] = {};
 u32 g_RootLba = 0;
 u32 g_RootSize = 0;
+// Whether the image's bytes are asked of the page rather than read through its file (the web's JSPI build, on a streamed disc)
+bool g_PageReads = false;
+// Whether the stack running now may suspend (Platform::Files::SetReadsMaySuspend). A read made anywhere else -- a frame's
+// drawing, or a call the page makes into the module while a step is suspended -- is not on a promising export's stack, where
+// suspending would trap, so it reads through the file (blocking) instead. Not under g_Mutex: it is the stack's, not the image's
+bool g_ReadsMaySuspend = false;
 
 // A directory record's fields, as the volume records them
 struct Record
@@ -132,6 +147,48 @@ bool NameMatches(const std::string& recorded, const std::string& wanted)
     return MatchesUpper(recorded, wanted) || MatchesUpper(base, wanted);
 }
 
+// The image file's own bytes at a file offset (a raw dump's sectors included): the page's when it reads the image itself, the
+// file's otherwise. A page read that comes up short (a failed request) is read again through the file, which blocks but
+// does not fail the game's read
+size_t ReadFileBytes(std::FILE* file, bool pageReads, u64 offset, u8* destination, size_t size)
+{
+#if defined(__EMSCRIPTEN__)
+    if (pageReads && size > 0 && size <= 0x7FFFFFFF)
+    {
+        const s32 wanted = static_cast<s32>(size);
+        // What the page holds is copied at once; only a read that needs a chunk fetched suspends, and only on a stack that may.
+        // While it is suspended the page can call into the module (a stream read landing, input, the audio callback): those
+        // run on stacks of their own, so the flag is down for them and up again when this one resumes
+        s32 got = twinsanity_disc_copy(static_cast<double>(offset), wanted, destination);
+        if (got == 0 && g_ReadsMaySuspend)
+        {
+            g_ReadsMaySuspend = false;
+            got = twinsanity_disc_read(static_cast<double>(offset), wanted, destination);
+            g_ReadsMaySuspend = true;
+        }
+        if (got == wanted)
+        {
+            return size;
+        }
+    }
+#endif
+    size_t done = 0;
+    while (done < size)
+    {
+        if (ISO_SEEK(file, offset + done) != 0)
+        {
+            break;
+        }
+        const size_t got = std::fread(destination + done, 1, size - done, file);
+        done += got;
+        if (got == 0)
+        {
+            break;
+        }
+    }
+    return done;
+}
+
 // The image's logical bytes: a plain image is the file itself, a raw dump loses its sync headers and ECC to the remap
 s32 ReadBytes(u64 offset, void* buffer, s32 size)
 {
@@ -151,21 +208,7 @@ s32 ReadBytes(u64 offset, void* buffer, s32 size)
 
     if (g_Stride == SectorSize)
     {
-        size_t done = 0;
-        while (done < wanted)
-        {
-            if (ISO_SEEK(g_Image, offset + done) != 0)
-            {
-                break;
-            }
-            const size_t got = std::fread(destination + done, 1, wanted - done, g_Image);
-            done += got;
-            if (got == 0)
-            {
-                break;
-            }
-        }
-        return static_cast<s32>(done);
+        return static_cast<s32>(ReadFileBytes(g_Image, g_PageReads, offset, destination, wanted));
     }
 
     // A raw dump: the sectors the read spans are taken in runs, the whole run read at once (sync headers and ECC with it) and
@@ -187,7 +230,7 @@ s32 ReadBytes(u64 offset, void* buffer, s32 size)
             run.resize(bytes);
         }
 
-        if (ISO_SEEK(g_Image, sector * g_Stride) != 0 || std::fread(run.data(), 1, bytes, g_Image) != bytes)
+        if (ReadFileBytes(g_Image, g_PageReads, sector * g_Stride, run.data(), bytes) != bytes)
         {
             break;
         }
@@ -316,8 +359,13 @@ bool Platform::Iso9660::LooksLikeImage(const char* path)
         return false;
     }
 
+    bool pageReads = false;
+#if defined(__EMSCRIPTEN__)
+    // The streamed disc's first look, made without blocking where the page can (Open's reads are made the same way)
+    pageReads = std::strncmp(path, "/disc/", 6) == 0 && twinsanity_disc_async() != 0;
+#endif
     u8 sector[RawSectorSize] = {};
-    const size_t read = std::fread(sector, 1, sizeof(sector), file);
+    const size_t read = ReadFileBytes(file, pageReads, 0, sector, sizeof(sector));
 
     // A raw dump starts with the 12-byte sync pattern; a plain image has the descriptor where the volume's sixteenth sector is
     static const u8 Sync[12] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
@@ -326,10 +374,11 @@ bool Platform::Iso9660::LooksLikeImage(const char* path)
     {
         isImage = true;
     }
-    else if (ISO_SEEK(file, static_cast<u64>(PvdSector) * SectorSize) == 0)
+    else
     {
         u8 descriptor[6] = {};
-        if (std::fread(descriptor, 1, sizeof(descriptor), file) == sizeof(descriptor))
+        if (ReadFileBytes(file, pageReads, static_cast<u64>(PvdSector) * SectorSize, descriptor, sizeof(descriptor)) ==
+            sizeof(descriptor))
         {
             isImage = descriptor[0] == 1 && std::memcmp(descriptor + 1, "CD001", 5) == 0;
         }
@@ -356,6 +405,11 @@ bool Platform::Iso9660::Open(const char* imagePath)
 
     const u64 fileBytes = FileSize(file);
     ISO_SEEK(file, 0);
+    bool pageReads = false;
+#if defined(__EMSCRIPTEN__)
+    // The page streams the image it mounted at /disc (web/shell.html mountDisc); one it copied into its memory is read as a file
+    pageReads = std::strncmp(imagePath, "/disc/", 6) == 0 && twinsanity_disc_async() != 0;
+#endif
 
     u32 stride = SectorSize;
     u32 userOffset = 0;
@@ -363,7 +417,7 @@ bool Platform::Iso9660::Open(const char* imagePath)
     {
         static const u8 Sync[12] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
         u8 header[16] = {};
-        if (fileBytes >= RawSectorSize && std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        if (fileBytes >= RawSectorSize && ReadFileBytes(file, pageReads, 0, header, sizeof(header)) == sizeof(header) &&
             std::memcmp(header, Sync, sizeof(Sync)) == 0)
         {
             stride = RawSectorSize;
@@ -374,8 +428,9 @@ bool Platform::Iso9660::Open(const char* imagePath)
     }
 
     u8 descriptor[SectorSize] = {};
-    if (ISO_SEEK(file, static_cast<u64>(PvdSector) * stride + userOffset) != 0 ||
-        std::fread(descriptor, 1, sizeof(descriptor), file) != sizeof(descriptor) || descriptor[0] != 1 ||
+    if (ReadFileBytes(file, pageReads, static_cast<u64>(PvdSector) * stride + userOffset, descriptor, sizeof(descriptor)) !=
+            sizeof(descriptor) ||
+        descriptor[0] != 1 ||
         std::memcmp(descriptor + 1, "CD001", 5) != 0)
     {
         std::fprintf(stderr, "iso9660: %s has no ISO9660 volume descriptor at sector 16\n", imagePath);
@@ -386,6 +441,13 @@ bool Platform::Iso9660::Open(const char* imagePath)
     std::lock_guard<std::mutex> lock(g_Mutex);
     g_Image = file;
     g_Path = imagePath;
+    g_PageReads = pageReads;
+#if defined(__EMSCRIPTEN__)
+    if (g_PageReads)
+    {
+        std::fprintf(stderr, "iso9660: %s is read by the page without blocking (JSPI)\n", imagePath);
+    }
+#endif
     g_Bytes = bytes;
     g_Stride = stride;
     g_UserOffset = userOffset;
@@ -463,6 +525,7 @@ void Platform::Iso9660::Close()
     }
     g_Image = nullptr;
     g_Path.clear();
+    g_PageReads = false;
     g_Bytes = 0;
     g_Stride = SectorSize;
     g_UserOffset = 0;
@@ -598,6 +661,20 @@ s32 Platform::Iso9660::ReadAt(u64 offset, void* buffer, s32 size)
 {
     std::lock_guard<std::mutex> lock(g_Mutex);
     return ReadBytes(offset, buffer, size);
+}
+
+void Platform::Iso9660::SetReadsMaySuspend(bool maySuspend)
+{
+    g_ReadsMaySuspend = maySuspend;
+}
+
+s32 Platform::Iso9660::ReadImageFile(const char* path, u64 offset, void* buffer, s32 size)
+{
+    if (g_Image == nullptr || path == nullptr || g_Path != path || buffer == nullptr || size <= 0)
+    {
+        return 0;
+    }
+    return static_cast<s32>(ReadFileBytes(g_Image, g_PageReads, offset, static_cast<u8*>(buffer), static_cast<size_t>(size)));
 }
 
 bool Platform::Iso9660::Direct()

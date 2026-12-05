@@ -579,6 +579,15 @@ s32 SdlAudio::Spu2::Device::MixVoice(s32 coreIndex, s32 index, s32& dryLeft, s32
     voice.volumeLeft.Step();
     voice.volumeRight.Step();
 
+    // A stopped voice adds nothing and its next Start() resets everything the reader below would move (the block it is on,
+    // its flags and loop point, the FIFO and the pitch counter), so running the reader for it changes nothing anyone hears.
+    // Most of the 48 voices are stopped most of the time, and the reader's header read walked into the cold 2 MB sound memory
+    // for each of them once per output sample. Only the volume slides above carry over a restart, so they still step
+    if (!voice.Active())
+    {
+        return 0;
+    }
+
     DecodeSamples(coreIndex, index);
 
     s32 value = 0;

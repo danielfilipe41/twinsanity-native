@@ -4,7 +4,9 @@
 // SubmitQuad with the white texture standing in until then). The bgfx objects are process singletons made lazily.
 #include "host_graphics.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 
 #include "host_shaders.h"
 
@@ -75,6 +77,7 @@ bgfx::TextureHandle HostWhiteTexture()
 }
 HostTextureCache::HostTextureCache()
 {
+    std::fill(std::begin(front), std::end(front), ~0u);
 }
 
 namespace
@@ -252,19 +255,36 @@ HostTextureUpload HostTextureCache::GetOrUpload(const HostTextureKey& key, const
     return uploaded;
 }
 
-bgfx::TextureHandle HostTextureCache::Find(const void* transfer) const
+const HostTextureCache::Entry* HostTextureCache::Lookup(const void* transfer) const
 {
+    const size_t address = reinterpret_cast<size_t>(transfer);
+    u32& slot = front[((address >> 4) ^ (address >> 14)) & (FrontSlots - 1)];
+    if (slot < entries.size())
+    {
+        const Entry& cached = entries[slot];
+        if (cached.used && cached.key.transfer == transfer)
+        {
+            return &cached;
+        }
+    }
+
     const auto found = byTransfer.find(transfer);
     if (found == byTransfer.end())
     {
-        return BGFX_INVALID_HANDLE;
+        return nullptr;
     }
 
-    const Entry& entry = entries[found->second];
+    slot = static_cast<u32>(found->second);
+    return &entries[found->second];
+}
+
+bgfx::TextureHandle HostTextureCache::Find(const void* transfer) const
+{
+    const Entry* entry = Lookup(transfer);
     bgfx::TextureHandle handle = BGFX_INVALID_HANDLE;
-    if (entry.used)
+    if (entry != nullptr && entry->used)
     {
-        handle = entry.texture;
+        handle = entry->texture;
     }
 
     return handle;
@@ -272,25 +292,19 @@ bgfx::TextureHandle HostTextureCache::Find(const void* transfer) const
 
 bool HostTextureCache::FindSize(const void* transfer, u32* width, u32* height) const
 {
-    const auto found = byTransfer.find(transfer);
-    if (found == byTransfer.end())
-    {
-        return false;
-    }
-
-    const Entry& entry = entries[found->second];
-    if (!entry.used)
+    const Entry* found = Lookup(transfer);
+    if (found == nullptr || !found->used)
     {
         return false;
     }
 
     if (width != nullptr)
     {
-        *width = entry.width;
+        *width = found->width;
     }
     if (height != nullptr)
     {
-        *height = entry.height;
+        *height = found->height;
     }
 
     return true;

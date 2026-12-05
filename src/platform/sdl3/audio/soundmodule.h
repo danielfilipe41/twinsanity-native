@@ -218,6 +218,10 @@ private:
     // When each of those stops being held: a stream's voice never ends by itself (a music track loops), so held for good it would
     // leave the music silent with a player that believes it is playing
     u64 m_tailUntil[VoiceCount] = {};
+    // The frames mixed so far, which is the tails' clock (MixedMs): the mix may run on the browser's audio thread, where the game's
+    // own clock is not there to read, and a hold measured in the sound it covers is the hold the player hears
+    u64 m_mixedFrames = 0;
+    u64 MixedMs() const { return m_mixedFrames / 48; }
     // When each stream began playing, and when the skip's silence began: a track that began under it is the scene's own, and ends
     // with the scene rather than coming back as the voice that carried on after a skip
     u64 m_streamStart[StreamChannels] = {};

@@ -30,7 +30,7 @@ What a link needs:
    ```sh
    make -C third_party/bgfx .build/projects/gmake-wasm   # needs genie on PATH, or run it once from a checkout that has one
    make -C third_party/bgfx/.build/projects/gmake-wasm EMSCRIPTEN=<emcc's directory> config=release \
-        CPPFLAGS="-DBGFX_CONFIG_RENDERER_WEBGPU=1 -DBGFX_CONFIG_RENDERER_OPENGLES=30" \
+        CPPFLAGS="-DBGFX_CONFIG_RENDERER_WEBGPU=1 -DBGFX_CONFIG_RENDERER_OPENGLES=30 -matomics -mbulk-memory" \
         bgfx bimg bimg_decode bx
    ```
 
@@ -38,8 +38,10 @@ What a link needs:
    commented out), so the renderer is switched on from the command line and no file of the submodule is edited. The
    `BGFX_CONFIG_RENDERER_*` defaults are `#ifndef` blocks that only apply when none is defined: naming one turns the whole
    default set off, which is why `WEBGPU` comes with `OPENGLES` (the version number is that renderer's, 30 for WebGL 2).
-   Without them the library has no `webgpu` renderer and a build that asks for one fails at init. The page's workflow
-   (`.github/workflows/pages.yml`) passes both defines.
+   Without them the library has no `webgpu` renderer and a build that asks for one fails at init. `-matomics
+   -mbulk-memory` are for the threaded link (below), which wasm-ld only makes when every object it takes carries both; the
+   game's own objects get them from `configure.py`. The page's workflow (`.github/workflows/pages.yml`) passes all four.
+   Libraries built before without them have to be built again (`make ... clean` first: make does not see a flag change).
 
 2. `WEBGPU=1` for a build that can run it: bgfx waits on the browser through `wgpuInstanceWaitAny` only to get an adapter and
    a device, which a module that cannot suspend may not do. So there is no Asyncify: the page (`web/shell.html`) requests
@@ -52,6 +54,15 @@ What a link needs:
    DATA=runtime WEBGPU=1 PLATFORM=web python3 configure.py && ninja game
    # play at http://localhost:8080/game.html?stats&renderer=webgpu
    ```
+
+   `ninja game` links the same objects three times: `game.js`/`game.wasm` (every browser), `game-jspi.js`/`game-jspi.wasm`
+   (`-sJSPI`, JS Promise Integration) and `game-mt.js`/`game-mt.wasm`, the threaded page (below). The page loads the JSPI build where the browser has `WebAssembly.Suspending` and
+   `WebAssembly.promising` (Chrome 137+, Firefox) and the other one elsewhere (Safari); `?nojspi` forces the other one, and
+   the log's first line says which (`web: JSPI on/off`). In the JSPI build a disc read whose chunks the page does not hold
+   suspends the game's stack while the page fetches them (`web/disc_library.js`, `iso9660.cpp`) instead of making a
+   synchronous request on the page's thread; the start-up (`main`) and each frame's step (`HostWebStepAsync`, `main.cpp`)
+   are the promising exports, and the frame's drawing runs after the step on the page's own stack. The `disc:` log line
+   counts the suspended reads beside the blocking ones. This is not Asyncify: nothing in the module is rewritten.
 3. The retail data as wasm. `DATA=runtime` needs the image's symbols to sit at their retail offsets inside one block, which
    is what `build/host/runtime/retail_data_symbols.s` does with `.set name, __retail_image + offset`: GNU as accepts that,
    the wasm assembler does not (no `.bss` directive, no symbol assignments with an addend). A wasm build needs the data
@@ -71,6 +82,26 @@ That writes `build/web/game.html`. Opening it over `file://` gives the picker, w
 page's file system; a page served over HTTP reads its image with Range requests instead, so the browser holds only the
 chunks the game is using rather than the whole image.
 
+The link has no `-sEMULATE_FUNCTION_POINTER_CASTS` (it cannot be linked together with JSPI and threads). wasm's indirect
+calls trap when a call site names another signature than the function it reaches, and the decomp's virtual calls do that
+in places the x86 and MIPS conventions let through (a slot one class declares with an argument another's function does not
+take, a result a caller ignores). So `CallVirtual` checks: `tools/wasm_signatures.py` reads every retail function's wasm
+signature from the objects at the link (`build/web/runtime/retail_signatures.cpp`), the loader records them by table index,
+and a call whose site disagrees goes through a generated switch that carries the arguments across by position, as the
+emulation did (`include/wasmcall.h`). A call through `CallVirtual` is one load and one compare more; nothing changes on the
+other platforms. A function pointer called any other way than `CallVirtual` still has to match its target's signature.
+
+The threaded page, `game-mt.js`, is the JSPI link over shared memory (`-pthread -sAUDIO_WORKLET -sWASM_WORKERS`, at most
+2 GB): the sound is mixed on the browser's audio worklet thread (`web/audio_worklet.cpp`, `SdlAudio::WorkletRender`) rather
+than in SDL's callback on the page's thread, where the game's step and its drawing run. The worklet never waits on the game:
+it mixes ahead into a ring of its own whenever the game is not holding the sound module, and plays what it has otherwise.
+Shared memory needs a cross-origin isolated page. `tools/web_host.py` sends the two headers for that itself; a host that
+cannot (GitHub Pages) gets them from `web/coi-sw.js`, a service worker the page registers on its first visit and reloads
+once for, before the player has touched anything. The page loads `game-mt.js` when it is isolated and the browser has JSPI
+and `AudioWorkletNode`, and the JSPI build otherwise; `?nomt` asks for the JSPI build, and a threaded run that stops
+before its first frame reloads with it, as a JSPI run falls back to `game.js`. The log's first line says which one runs
+(`web: threads on`).
+
 ## Hosting it
 
 The page looks for `disc.iso` or `disc.bin` beside itself and starts the game with the image it finds, so a site needs
@@ -87,6 +118,14 @@ a browser needs (`game.wasm` as `application/wasm`, no caching of the page and m
 when it answers Range requests -- nginx, Apache and `python3 -m http.server` all do -- as long as `.wasm` is served as
 `application/wasm`. `/game.html?disc=<url>` points the page at an image anywhere the site serves, and a server without
 Range support falls back to downloading the image whole.
+
+`tools/web_host.py` also serves the image as chunks, `GET /disc.chunks/<index>?size=<bytes>&v=<identity>`, gzipped when the
+browser's `Accept-Encoding` takes it (browsers offer only gzip/deflate over plain HTTP; br and zstd need HTTPS). Over Wi-Fi
+the bytes are what a level load waits on, and the level archives (`.BD`) shrink about 2.4x. The page learns of it from the
+`X-Disc-Chunks` header on the image (its value keys the chunk URLs, which are cacheable forever) and then reads both its
+blocking and its asynchronous chunks from there; any other host, or a `?disc=` URL, is read with Range requests as before.
+Chunks that gzip leaves above 95% of their size are sent plain, and the `disc:` log line reports the bytes that crossed the
+wire against the bytes read.
 
 Saves and settings live in the page's IndexedDB mount of `~/.local/share/twinsanity`, so they are per browser and per
 site origin, and survive a reload.
@@ -123,5 +162,6 @@ one allocation before reading it -- growing a file system file by copying costs 
 full disc does not fit in. A hosted image (`?disc=<url>`) is read a chunk at a time instead when the host answers Range
 requests, and needs no memory for the image.
 
-Pages serves `.wasm` as `application/wasm`, which is what the module asks for. It needs no cross-origin isolation: this
-build has no threads and no `SharedArrayBuffer`.
+Pages serves `.wasm` as `application/wasm`, which is what the module asks for. Pages sends no cross-origin isolation
+headers, so the threaded build gets them from the page's service worker (`coi-sw.js`, published beside it): the first
+visit runs the JSPI build or reloads once into the threaded one, and every visit after that is isolated from the start.

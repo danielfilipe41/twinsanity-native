@@ -127,6 +127,9 @@ struct HostPlayer
     s32 descriptor = -1;
     u32 fileSize = 0;
     u32 fileRead = 0;
+    // Where the page was last asked to fetch ahead from (UINT32_MAX: not yet): it is asked again once the read has moved on
+    // a chunk, not every step
+    u32 prefetchAskedAt = UINT32_MAX;
     std::vector<u8> piece;
     std::unique_ptr<HostMovie::Demux> demux;
     bool demuxDone = false;
@@ -807,12 +810,13 @@ void DemuxAvailable(HostPlayer* host)
 // The page's chunk cache (web/shell.html), as stream.cpp uses it: a range copied out only when every chunk of it is held
 // (0 when one is not, -1 when the page reads its disc some other way), and a range the page fetches in the background
 EM_JS(s32, MovieCopyCached, (u32 offset, u32 size, void* destination), {
-    return Module.twinsanityCopyCached ? Module.twinsanityCopyCached(offset, size, destination) : -1;
+    // Unsigned again (>>> 0): EM_JS passes them as signed, and a movie past the image's first 2 GB would name a negative chunk
+    return Module.twinsanityCopyCached ? Module.twinsanityCopyCached(offset >>> 0, size >>> 0, destination >>> 0) : -1;
 });
 
 EM_JS(void, MoviePrefetchRange, (u32 offset, u32 size), {
     if (Module.twinsanityPrefetchRange) {
-        Module.twinsanityPrefetchRange(offset, size);
+        Module.twinsanityPrefetchRange(offset >>> 0, size >>> 0);
     }
 });
 
@@ -898,8 +902,13 @@ bool BehindLead(HostPlayer* host, u32 pictures, u32 audioFrames)
 void ReadAhead(HostPlayer* host, u32 budget, u32 pictures, u32 audioFrames, bool wait)
 {
 #if defined(__EMSCRIPTEN__)
-    if (!wait && host->descriptor >= 0 && host->fileRead < host->fileSize)
+    // The page's chunks are 256 KB: asking again before the read has moved a chunk on asks for the same chunks, which the page
+    // only finds already held or on their way -- a walk of the range in the page's script every step for nothing
+    constexpr u32 PrefetchStep = 0x40000;
+    if (!wait && host->descriptor >= 0 && host->fileRead < host->fileSize &&
+        (host->prefetchAskedAt == UINT32_MAX || host->fileRead - host->prefetchAskedAt >= PrefetchStep))
     {
+        host->prefetchAskedAt = host->fileRead;
         u32 span = host->fileSize - host->fileRead;
         if (span > PrefetchBytes)
         {
@@ -927,13 +936,14 @@ void ReadAhead(HostPlayer* host, u32 budget, u32 pictures, u32 audioFrames, bool
 // movie is finished. A decoder that wants bytes not read yet gets them now (the read-ahead fell behind)
 void DecodeNext(HostPlayer* host)
 {
-    HostMovie::YuvFrame frame;
+    // Kept between calls, so a picture is decoded into a buffer that already has its size instead of a new one each time
+    static HostMovie::YuvFrame frame;
     while (true)
     {
         s32 got = host->decoder.NextFrame(&frame);
         if (got == 1)
         {
-            host->staging = frame;
+            std::swap(host->staging, frame);
             host->stagingValid = true;
             return;
         }
@@ -956,7 +966,8 @@ bool QueueDecoded(HostPlayer* host)
     {
         return false;
     }
-    host->queue[host->queued] = host->staging;
+    // Swapped, not copied: staging is decoded into again before it is read (every QueueDecoded is followed by DecodeNext)
+    std::swap(host->queue[host->queued], host->staging);
     host->queued++;
     return true;
 }
@@ -1002,6 +1013,7 @@ bool Platform::Movie::Open(Player* player, const char* file, u32 audioChannel, s
     host->descriptor = descriptor;
     host->fileSize = static_cast<u32>(size);
     host->fileRead = 0;
+    host->prefetchAskedAt = UINT32_MAX;
     host->piece.resize(ReadPieceBytes);
     host->audioChannel = audioChannel;
     host->audioBytes = 0;
@@ -1123,7 +1135,7 @@ void Platform::Movie::WaitFrame(Player* player)
         {
             if (host->queued > 1)
             {
-                host->queue[0] = host->queue[1];
+                std::swap(host->queue[0], host->queue[1]);
             }
             host->queued--;
         }
@@ -1152,11 +1164,13 @@ void Platform::Movie::QueuePicture(Player* player)
     {
         return;
     }
-    host->current = host->queue[0];
+    // Pictures move between the slots by swapping their buffers: a slot past `queued` is never read, so what a swap leaves
+    // there is only storage for the next picture, and a 640x480 picture is no longer copied (460 KB) twice a step
+    std::swap(host->current, host->queue[0]);
     host->hasCurrent = true;
     if (host->queued > 1)
     {
-        host->queue[0] = host->queue[1];
+        std::swap(host->queue[0], host->queue[1]);
     }
     host->queued--;
     host->rgbaCurrent = false;

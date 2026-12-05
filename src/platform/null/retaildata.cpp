@@ -11,6 +11,20 @@
 // program's own data is pointed at the same place in the image. What is left is data.
 #include "platform/retaildata.h"
 
+#if defined(__EMSCRIPTEN__)
+#include "wasmcall.h"
+
+#include <vector>
+
+namespace RetailSymbols
+{
+extern const u32 HostCodeSignatures[];
+}
+
+const u32* WasmCall::g_Signatures = nullptr;
+u32 WasmCall::g_SignatureCount = 0;
+#endif
+
 #include <cstdio>
 
 #if defined(TWINSANITY_RUNTIME_DATA)
@@ -303,6 +317,33 @@ void* FindCode(u32 address)
     return nullptr;
 }
 
+#if defined(__EMSCRIPTEN__)
+std::vector<u32> g_SignatureTable;
+
+void RecordSignatures()
+{
+    u32 most = 0;
+    for (u32 index = 0; index < RetailSymbols::HostCodeCount; index++)
+    {
+        const u32 slot = static_cast<u32>(reinterpret_cast<uintptr_t>(RetailSymbols::HostCodes[index].host));
+        most = slot > most ? slot : most;
+    }
+
+    g_SignatureTable.assign(most + 1, 0);
+    for (u32 index = 0; index < RetailSymbols::HostCodeCount; index++)
+    {
+        const u32 slot = static_cast<u32>(reinterpret_cast<uintptr_t>(RetailSymbols::HostCodes[index].host));
+        if (slot != 0)
+        {
+            g_SignatureTable[slot] = RetailSymbols::HostCodeSignatures[index];
+        }
+    }
+
+    WasmCall::g_Signatures = g_SignatureTable.data();
+    WasmCall::g_SignatureCount = static_cast<u32>(g_SignatureTable.size());
+}
+#endif
+
 bool g_Loaded = false;
 std::string g_ExecutablePath;
 }
@@ -492,6 +533,10 @@ bool Platform::RetailData::Load(bool verbose)
                      from, executable.size(), copyCount, copiedBytes, codePointers, offsetPointers, dataPointers,
                      undefined, dangling);
     }
+#if defined(__EMSCRIPTEN__)
+    // Each retail function's own wasm signature by its table index, for CallVirtual's check (wasmcall.h)
+    RecordSignatures();
+#endif
     if (undefined != 0)
     {
         std::fprintf(stderr, "retail-data: %u pointer word(s) name code the port has no function for; the tables holding "

@@ -2429,18 +2429,23 @@ s32 Decoder::NextFrame(YuvFrame* frame)
             // The anchor just decoded takes the held slot; the one it
             // displaces has had every B after it shown and goes out now
             bool hadAnchor = m_haveAnchor;
+            // Moved out rather than copied (DecodeAnchor writes the held slot whole), and moved back if the decode fails
             YuvFrame previous;
             if (hadAnchor)
             {
-                previous = m_heldAnchor;
+                previous = ::std::move(m_heldAnchor);
             }
             if (!DecodeAnchor(&picture))
             {
+                if (hadAnchor)
+                {
+                    m_heldAnchor = ::std::move(previous);
+                }
                 continue;
             }
             if (hadAnchor)
             {
-                *frame = previous;
+                *frame = ::std::move(previous);
                 m_decoded++;
                 return 1;
             }
@@ -2448,7 +2453,7 @@ s32 Decoder::NextFrame(YuvFrame* frame)
         }
         if (m_haveAnchor && (m_sequenceEnded || m_scan >= m_stream.size()))
         {
-            *frame = m_heldAnchor;
+            *frame = ::std::move(m_heldAnchor);
             m_haveAnchor = false;
             m_decoded++;
             return 1;

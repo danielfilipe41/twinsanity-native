@@ -29,6 +29,13 @@ s32 ReadAt(u64 offset, void* buffer, s32 size);
 // image with no patch over it, false for a raw dump (whose sectors are remapped) and for a patched volume (whose bytes are
 // the patch's). A host that reads the image itself (the page's disc) may only skip this reader for the true case
 bool Direct();
+// Whether a read of the image the page streams may suspend the running wasm stack (Platform::Files::SetReadsMaySuspend)
+void SetReadsMaySuspend(bool maySuspend);
+// The opened image file's own bytes at a file offset (a raw dump's sync headers and ECC included), read the way the reader
+// reads them: through the page, suspending when it may, for the image the page streams. 0 when the reader has no image, or
+// when path is not the image it opened. For a patch of the disc (Platform::DiscPatch), whose reads of the image underneath
+// would otherwise be synchronous file reads on the web. Takes no lock: it is called from inside the reader's own read
+s32 ReadImageFile(const char* path, u64 offset, void* buffer, s32 size);
 
 // The image the reader opened ("" when it has none): a patch of the disc (Platform::DiscPatch) is read over it
 const char* ImagePath();

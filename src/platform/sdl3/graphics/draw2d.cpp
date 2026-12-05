@@ -128,6 +128,7 @@ void SubmitQuads(const Platform::Graphics::HostMaterial* material, bgfx::ViewId 
     const Platform::Graphics::HostMaterialState state = Platform::Graphics::HostMaterialStateOf(material, Draw2DPass, false);
     // The material's own bucket (the UI's, the fonts', the distortion's): retail draws 2D in the bucket its material names,
     // so a font page's quads land after the UI's and the gem's hexagons after the particles, as on the console
+    Platform::Graphics::HostNoteSequentialView(view);
     bgfx::setViewMode(view, bgfx::ViewMode::Sequential);
     Platform::Graphics::HostSceneSetView(view);
     bgfx::setState(state.state);
@@ -237,6 +238,7 @@ void SubmitStrip(Platform::Graphics::HostMaterial* material, const Draw2DVertex*
     Platform::Graphics::HostMaterial* stripMaterial =
         material != nullptr ? material : reinterpret_cast<Platform::Graphics::HostMaterial*>(Platform::Graphics::FlatMaterial());
     const bgfx::ViewId view = ViewOf2D(stripMaterial);
+    Platform::Graphics::HostNoteSequentialView(view);
     bgfx::setViewMode(view, bgfx::ViewMode::Sequential);
     Platform::Graphics::HostSceneSetView(view);
     const Platform::Graphics::HostMaterialState state =

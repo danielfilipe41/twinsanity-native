@@ -308,6 +308,12 @@ private:
     // The live entry's slot by its transfer (the GameTexture*), so a draw's lookup is a hash probe instead of a scan of
     // every texture the session has decoded
     std::unordered_map<const void*, size_t> byTransfer;
+    // A direct-mapped front cache of byTransfer for the per-draw Find/FindSize: a slot index into `entries`, trusted only when that
+    // entry is used and names this very transfer (entries[slot].key.transfer), which every upload replacement, InvalidateTransfer
+    // and Clear breaks (used false), and a slot reuse for another transfer changes the key. A miss in the cache goes to the hash
+    static constexpr size_t FrontSlots = 1024;
+    mutable u32 front[FrontSlots];
+    const Entry* Lookup(const void* transfer) const;
     // The slots InvalidateTransfer emptied: a later upload takes one rather than growing the vector
     std::vector<size_t> freeSlots;
 };

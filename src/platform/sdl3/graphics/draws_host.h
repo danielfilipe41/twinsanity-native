@@ -210,6 +210,8 @@ bgfx::TextureHandle HostSceneDepthIfMade();
 
 bgfx::FrameBufferHandle HostSceneTargetIfMade();
 // Binds the scene target to a view that should draw into it, at the window's size
+// A view a 2D draw makes sequential: the rigid draws held in it are submitted, and it holds no run of its own from then on
+void HostNoteSequentialView(bgfx::ViewId view);
 void HostSceneSetView(bgfx::ViewId view);
 // Copies the finished scene (its colour, the frame's alpha included) over the backbuffer
 void HostCompositeScene();

@@ -44,14 +44,15 @@ jobs:
       # then only the four libraries this build links: the examples the makefile's wasm target also builds are not needed.
       # Its Emscripten config leaves the WebGPU renderer out, so these two defines turn on the pair the page runs: WebGPU
       # first, GL ES (WebGL) beside it for a browser without WebGPU, and the GL version named rather than left to the
-      # defaults those defines switch off
+      # defaults those defines switch off. -matomics -mbulk-memory: the threaded page (game-mt, shared memory) links these
+      # libraries too, and wasm-ld takes shared memory only when every object carries both features
       - name: bgfx, bx and bimg for wasm32
         run: |
           set -o pipefail
           export EMSCRIPTEN="$(dirname "$(command -v emcc)")"
           make -C third_party/bgfx .build/projects/gmake-wasm
           make -C third_party/bgfx/.build/projects/gmake-wasm config=release \
-               CPPFLAGS="-DBGFX_CONFIG_RENDERER_WEBGPU=1 -DBGFX_CONFIG_RENDERER_OPENGLES=30" \
+               CPPFLAGS="-DBGFX_CONFIG_RENDERER_WEBGPU=1 -DBGFX_CONFIG_RENDERER_OPENGLES=30 -matomics -mbulk-memory" \
                bgfx bimg bimg_decode bx -j"$(nproc)"
 
       # WEBGPU=1: the page starts on WebGPU (about ten frames a second more than WebGL on a phone, and the only renderer
